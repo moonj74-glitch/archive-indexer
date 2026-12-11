@@ -44,7 +44,14 @@ def atomic_write_text(path: Path, text: str) -> None:
         fh.write(text)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:  # Dropbox or antivirus can hold the file for a moment while syncing it
+            if attempt == 19:
+                raise
+            time.sleep(0.5)
 
 
 def atomic_write_json(path: Path, data) -> None:

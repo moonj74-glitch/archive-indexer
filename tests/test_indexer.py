@@ -216,3 +216,20 @@ def test_bad_key_stops_run_without_marking_files(tmp_path):
     assert main(["--config", str(cfg)], client=FakeClient(AuthenticationError("invalid x-api-key"))) == 3
     assert not (tmp_path / "out" / "catalog.json").exists() or \
         all(f["status"] != "error" for f in read_catalog(tmp_path)["files"])
+
+
+def test_save_retries_while_dropbox_holds_the_file(tmp_path, monkeypatch):
+    from archive_indexer import util
+    real_replace, calls = util.os.replace, []
+
+    def busy_twice(src, dst):
+        calls.append(dst)
+        if len(calls) < 3:
+            raise PermissionError(5, "Access is denied")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(util.os, "replace", busy_twice)
+    monkeypatch.setattr(util.time, "sleep", lambda s: None)
+    target = tmp_path / "CATALOG.md"
+    util.atomic_write_text(target, "hello")
+    assert target.read_text(encoding="utf-8") == "hello" and len(calls) == 3
