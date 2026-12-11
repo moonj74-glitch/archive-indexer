@@ -1,0 +1,218 @@
+import json
+import os
+import time
+from pathlib import Path
+
+import docx
+import pytest
+
+from archive_indexer.cli import main
+from archive_indexer.extract import extract_text, fit_text
+from tests.fakes import FakeClient, write_pdf
+
+GOOD = {"title": "The Excluded Middle, Chapter 1", "kind": "book chapter", "book_code": "TEM",
+        "summary": "A chapter about premature closure.", "topics": ["philosophy", "logic"],
+        "year": "2026", "version_hint": "C1v2"}
+
+BOOKS = '[[books]]\ncode = "TEM"\ntitle = "The Excluded Middle"\n[[books]]\ncode = "HIM"\ntitle = "Held in Motion"\n'
+
+
+def setup(tmp_path, monthly=100.0, per_run=20.0, max_files=0):
+    root = tmp_path / "papers"
+    (root / "sub").mkdir(parents=True)
+    (root / "a.txt").write_text("An old essay about logic and the excluded middle. " * 20, encoding="utf-8")
+    d = docx.Document()
+    d.add_paragraph("Chapter One. The Excluded Middle begins with a question about what counts as real. " * 5)
+    d.save(root / "sub" / "b.docx")
+    write_pdf(root / "c.pdf", "A paper on consciousness and transduction written in 2019 for a seminar")
+    (root / "~$b.docx").write_text("lock", encoding="utf-8")
+    (root / "notes.xyz").write_text("ignored", encoding="utf-8")
+    (tmp_path / "books.toml").write_text(BOOKS, encoding="utf-8")
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f"""roots = ['{root}']
+output_folder = '{tmp_path / "out"}'
+books_file = 'books.toml'
+[limits]
+monthly_cap_usd = {monthly}
+per_run_cap_usd = {per_run}
+max_files_per_run = {max_files}
+""", encoding="utf-8")
+    return root, cfg
+
+
+def read_catalog(tmp_path):
+    return json.loads((tmp_path / "out" / "catalog.json").read_text(encoding="utf-8"))
+
+
+def snapshot(root):
+    return {p: (p.read_bytes(), p.stat().st_mtime) for p in root.rglob("*") if p.is_file()}
+
+
+def test_extracts_docx_pdf_txt(tmp_path):
+    root, _ = setup(tmp_path)
+    assert "excluded middle" in extract_text(root / "a.txt")
+    assert "Chapter One" in extract_text(root / "sub" / "b.docx")
+    assert "consciousness" in extract_text(root / "c.pdf")
+
+
+def test_fit_text_marks_partial():
+    text, partial = fit_text("x" * 1000, 300)
+    assert partial and "left out here" in text and len(text) < 600
+    assert fit_text("short", 300) == ("short", False)
+
+
+def test_indexes_all_and_writes_catalog(tmp_path):
+    root, cfg = setup(tmp_path)
+    before = snapshot(root)
+    client = FakeClient(GOOD)
+    assert main(["--config", str(cfg)], client=client) == 0
+    cat = read_catalog(tmp_path)
+    assert cat["count"] == 3
+    assert {f["status"] for f in cat["files"]} == {"indexed"}
+    assert all(f["book_code"] == "TEM" for f in cat["files"])
+    assert len(client.calls) == 3
+    call = client.calls[0]
+    assert call["model"] == "claude-opus-5-5"
+    assert call["fallbacks"] == "default"
+    assert call["output_config"]["format"]["type"] == "json_schema"
+    assert "TEM" in call["output_config"]["format"]["schema"]["properties"]["book_code"]["enum"]
+    md = (tmp_path / "out" / "CATALOG.md").read_text(encoding="utf-8")
+    assert "## TEM" in md and "Path:" in md
+    assert "book_code" in (tmp_path / "out" / "catalog.csv").read_text(encoding="utf-8")
+    # usage log written, source files untouched
+    rows = [json.loads(l) for l in (tmp_path / "out" / "_state" / "usage.jsonl").read_text().splitlines()]
+    assert len(rows) == 3 and rows[0]["cost_usd"] > 0
+    assert snapshot(root) == before
+
+
+def test_second_run_skips_unchanged_and_picks_up_changes(tmp_path):
+    root, cfg = setup(tmp_path)
+    main(["--config", str(cfg)], client=FakeClient(GOOD))
+    client = FakeClient(GOOD)
+    main(["--config", str(cfg)], client=client)
+    assert client.calls == []
+    time.sleep(1.1)
+    (root / "a.txt").write_text("A rewritten essay about something else entirely. " * 20, encoding="utf-8")
+    client = FakeClient(GOOD)
+    main(["--config", str(cfg)], client=client)
+    assert len(client.calls) == 1
+
+
+def test_touched_but_same_content_is_not_resent(tmp_path):
+    root, cfg = setup(tmp_path)
+    main(["--config", str(cfg)], client=FakeClient(GOOD))
+    future = time.time() + 100
+    os.utime(root / "a.txt", (future, future))
+    client = FakeClient(GOOD)
+    main(["--config", str(cfg)], client=client)
+    assert client.calls == []
+
+
+def test_dry_run_calls_nothing(tmp_path, capsys):
+    _, cfg = setup(tmp_path)
+    assert main(["--config", str(cfg), "--dry-run"], client=None) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["would_index"] == 3 and out["estimated_usd"] > 0
+    assert not (tmp_path / "out" / "_state" / "usage.jsonl").exists()
+
+
+def test_per_run_cap_stops_and_resumes(tmp_path, capsys):
+    _, cfg = setup(tmp_path, per_run=0.05)
+    client = FakeClient(GOOD)
+    main(["--config", str(cfg)], client=client)
+    out = json.loads(capsys.readouterr().out)
+    assert out["stopped_by_cap"].startswith("per-run cap")
+    assert len(client.calls) < 3
+    first = len(client.calls)
+    cfg.write_text(cfg.read_text().replace("per_run_cap_usd = 0.05", "per_run_cap_usd = 20.0"))
+    client2 = FakeClient(GOOD)
+    main(["--config", str(cfg)], client=client2)
+    assert first + len(client2.calls) == 3
+
+
+def test_monthly_cap_counts_earlier_runs(tmp_path, capsys):
+    _, cfg = setup(tmp_path, monthly=0.06)
+    main(["--config", str(cfg)], client=FakeClient(GOOD))
+    out = json.loads(capsys.readouterr().out)
+    assert out["stopped_by_cap"].startswith("monthly cap")
+
+
+def test_max_files_per_run(tmp_path):
+    _, cfg = setup(tmp_path, max_files=1)
+    client = FakeClient(GOOD)
+    main(["--config", str(cfg)], client=client)
+    assert len(client.calls) == 1
+
+
+def test_refusal_is_recorded_and_not_retried_unless_asked(tmp_path):
+    _, cfg = setup(tmp_path)
+    main(["--config", str(cfg)], client=FakeClient("REFUSE"))
+    cat = read_catalog(tmp_path)
+    assert {f["status"] for f in cat["files"]} == {"declined"}
+    client = FakeClient(GOOD)
+    main(["--config", str(cfg)], client=client)
+    assert client.calls == []
+    main(["--config", str(cfg), "--retry-failed"], client=client)
+    assert len(client.calls) == 3
+    assert {f["status"] for f in read_catalog(tmp_path)["files"]} == {"indexed"}
+
+
+def test_api_error_is_logged_and_run_continues(tmp_path):
+    _, cfg = setup(tmp_path)
+    client = FakeClient(RuntimeError("network down"), GOOD, GOOD)
+    main(["--config", str(cfg)], client=client)
+    statuses = sorted(f["status"] for f in read_catalog(tmp_path)["files"])
+    assert statuses == ["error", "indexed", "indexed"]
+
+
+def test_unknown_book_code_is_dropped(tmp_path):
+    _, cfg = setup(tmp_path)
+    main(["--config", str(cfg)], client=FakeClient({**GOOD, "book_code": "ZZZ"}))
+    assert all(f["book_code"] == "" for f in read_catalog(tmp_path)["files"])
+
+
+def test_lock_blocks_overlapping_run(tmp_path):
+    _, cfg = setup(tmp_path)
+    lock = tmp_path / "out" / "_state" / "run.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text("123")
+    assert main(["--config", str(cfg)], client=FakeClient(GOOD)) == 2
+
+
+def test_missing_files_are_marked_not_removed(tmp_path):
+    root, cfg = setup(tmp_path)
+    main(["--config", str(cfg)], client=FakeClient(GOOD))
+    (root / "a.txt").unlink()
+    main(["--config", str(cfg)], client=FakeClient(GOOD))
+    files = {Path(f["path"]).name: f for f in read_catalog(tmp_path)["files"]}
+    assert "a.txt" in files and files["a.txt"].get("missing_since")
+
+
+def test_usage_command(tmp_path, capsys):
+    _, cfg = setup(tmp_path)
+    main(["--config", str(cfg)], client=FakeClient(GOOD))
+    capsys.readouterr()
+    main(["--config", str(cfg), "--usage"])
+    assert json.loads(capsys.readouterr().out)["month_spent_usd"] > 0
+
+
+def test_network_errors_retry_on_later_runs_up_to_three_times(tmp_path):
+    _, cfg = setup(tmp_path, max_files=0)
+    for _ in range(3):
+        main(["--config", str(cfg)], client=FakeClient(RuntimeError("overloaded")))
+    client = FakeClient(GOOD)
+    main(["--config", str(cfg)], client=client)
+    assert client.calls == []  # gave up after 3 tries
+    main(["--config", str(cfg), "--retry-failed"], client=client)
+    assert len(client.calls) == 3
+
+
+class AuthenticationError(Exception):
+    pass
+
+
+def test_bad_key_stops_run_without_marking_files(tmp_path):
+    _, cfg = setup(tmp_path)
+    assert main(["--config", str(cfg)], client=FakeClient(AuthenticationError("invalid x-api-key"))) == 3
+    assert not (tmp_path / "out" / "catalog.json").exists() or \
+        all(f["status"] != "error" for f in read_catalog(tmp_path)["files"])

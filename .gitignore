@@ -1,0 +1,12 @@
+config.toml
+*.key
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+_state/
+catalog/
+review/

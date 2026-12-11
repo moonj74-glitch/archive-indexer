@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "archive-indexer"
+version = "1.0.0"
+description = "Archive Indexer: a background tool that uses the Claude API"
+requires-python = ">=3.11"
+dependencies = ["anthropic>=2.20", "python-docx>=1.1", "pypdf>=4.0"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+archive-indexer = "archive_indexer.cli:main"
+
+[tool.setuptools]
+packages = ["archive_indexer"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

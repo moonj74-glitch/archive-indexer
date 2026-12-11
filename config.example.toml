@@ -1,0 +1,32 @@
+# Archive Indexer settings. Copy this file to config.toml and change the folders.
+# Windows paths: use single quotes so backslashes are kept as written.
+
+# Folders to catalog. Every .docx, .pdf, .txt and .md file under them is read (never changed).
+roots = [
+  'C:\Users\jason\Dropbox\Moon Book',
+  'C:\Users\jason\iCloudDrive\Books',
+  'L:\Old Papers',
+]
+
+# Where the catalog goes (catalog.json, catalog.csv, CATALOG.md).
+# Put it somewhere GPT, Claude and Perplexity can be given, such as a Dropbox folder.
+output_folder = 'C:\Users\jason\Dropbox\Moon Book\_Catalog'
+
+# Usage log, run log and lock file. Default: a _state folder inside output_folder.
+# state_folder = 'C:\Users\jason\AppData\Local\ArchiveIndexer'
+
+books_file = 'books.toml'
+extensions = [".docx", ".pdf", ".txt", ".md"]
+# File or folder names to skip (wildcards allowed). "~$*" skips Word's temporary lock files.
+exclude = ["~$*", "*.tmp", ".*", "node_modules"]
+
+[claude]
+model = "claude-opus-5-5"
+effort = "medium"            # low | medium | high | xhigh | max
+use_fallbacks = true         # if a request is declined, let the API retry it on a fallback model
+max_chars_per_file = 400000  # about 115,000 tokens; longer files are sent as start + middle + end
+
+[limits]
+monthly_cap_usd = 100.0      # stop for the month once this much is spent (all runs together)
+per_run_cap_usd = 20.0       # stop a single run at this much
+max_files_per_run = 0        # 0 = no limit

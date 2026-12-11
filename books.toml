@@ -1,0 +1,178 @@
+# Jason's permanent book codes. The program offers these to Claude when it tags a file.
+# Add a line for any new book. Codes never change when a title or folder changes.
+# "aliases" are other names for the book or its folder.
+# "folder" is only used by Plaud Sorter (where recordings for that book are copied).
+# Example:  folder = 'C:\Users\jason\iCloudDrive\Books\The Excluded Middle'
+
+[[books]]
+code = "HIM"
+title = "Held in Motion"
+[[books]]
+code = "NSHAA"
+title = "Not So Human After All"
+[[books]]
+code = "ODF"
+title = "Ordinary Defiance"
+[[books]]
+code = "ATL"
+title = "Atlas Laughed"
+[[books]]
+code = "WHM"
+title = "White History Month"
+[[books]]
+code = "ITE"
+title = "Investigating the Extraordinary"
+[[books]]
+code = "MOC"
+title = "Why Experience Exists"
+aliases = ["The Mystery of Consciousness"]
+[[books]]
+code = "SWS"
+title = "Spirituality Without Sovereignty"
+[[books]]
+code = "WS"
+title = "When Science Gets It Wrong"
+[[books]]
+code = "WWD"
+title = "Why We Dance"
+[[books]]
+code = "GWF"
+title = "The God Who Forgot"
+aliases = ["Thecosmogenesis", "Theocosmogenesis"]
+[[books]]
+code = "WPB"
+title = "A Woman's Place Is in Battle"
+aliases = ["Women Warriors", "Women Have Always Fought"]
+[[books]]
+code = "IMPF"
+title = "Is My President Fascist?"
+aliases = ["Trump paper"]
+[[books]]
+code = "BGR"
+title = "Beyond the Golden Rule"
+[[books]]
+code = "DAR"
+title = "Dreams and Revelations"
+[[books]]
+code = "TEM"
+title = "The Excluded Middle"
+[[books]]
+code = "WFH"
+title = "When Faith Hurts"
+[[books]]
+code = "HCDD"
+title = "From Jesus to Doctrine"
+aliases = ["How Christian Doctrine Developed"]
+[[books]]
+code = "TP"
+title = "The Third Presence"
+[[books]]
+code = "CCR"
+title = "Cycles of Collapse and Renewal"
+[[books]]
+code = "WSW"
+title = "The Wrong Size of the World"
+aliases = ["Interconnectedness and New Discoveries"]
+[[books]]
+code = "STW"
+title = "Strange to Whom?"
+aliases = ["Odd Gods"]
+[[books]]
+code = "ECM"
+title = "Exploring Common Myths"
+[[books]]
+code = "AW"
+title = "The Awakened Woman"
+[[books]]
+code = "ETB"
+title = "Eighty-One Books (Ethiopian Bible project)"
+aliases = ["Ethiopian Bible"]
+[[books]]
+code = "JTF1"
+title = "The Jesus They Forgot, Book 1: The Foundations of Faith"
+[[books]]
+code = "JTF2"
+title = "The Jesus They Forgot, Book 2"
+[[books]]
+code = "JTF3"
+title = "The Jesus They Forgot, Book 3"
+[[books]]
+code = "MEM"
+title = "Jason Moon Memoir"
+[[books]]
+code = "SOP"
+title = "Seeds of Peace"
+[[books]]
+code = "TSW"
+title = "The Songs I Wrote"
+[[books]]
+code = "ATE"
+title = "At the Edge"
+[[books]]
+code = "BTS"
+title = "Before the Story"
+[[books]]
+code = "POS"
+title = "Measurable Mysteries"
+aliases = ["The Physics of Spirit"]
+[[books]]
+code = "TTAB"
+title = "The Trickster at the Boundary"
+[[books]]
+code = "NSH"
+title = "Natural Shaman"
+[[books]]
+code = "LTM"
+title = "Letters to Myself"
+[[books]]
+code = "AIM"
+title = "Art Is Medicine"
+[[books]]
+code = "BTB"
+title = "Beyond the Benefit"
+[[books]]
+code = "CEMP"
+title = "Christianity and Empire"
+[[books]]
+code = "CLAIR"
+title = "Knowing the Unknowable"
+[[books]]
+code = "CRI"
+title = "Christianity Reimagined"
+[[books]]
+code = "FSTR"
+title = "Famous and Strange"
+[[books]]
+code = "JESUSGLOBAL"
+title = "A Different Jesus"
+aliases = ["The Global Reinvention of Jesus"]
+[[books]]
+code = "PB"
+title = "The Christian Right and the Inversion of Jesus"
+[[books]]
+code = "PCW"
+title = "Prophecy - Collected Writings"
+[[books]]
+code = "SOM"
+title = "Through His Accusers' Eyes"
+[[books]]
+code = "TIL"
+title = "The Invisible Line"
+[[books]]
+code = "TNA"
+title = "From Theosophy to the New Age"
+[[books]]
+code = "TSTH"
+title = "The Sound in Their Hands"
+[[books]]
+code = "WCM"
+title = "What We Call Magic"
+[[books]]
+code = "WMC"
+title = "Where the Music Changed"
+[[books]]
+code = "WSGL"
+title = "When Science Got Lucky"
+[[books]]
+code = "WWTS"
+title = "Why We Tell Stories"
