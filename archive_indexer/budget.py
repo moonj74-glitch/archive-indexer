@@ -68,6 +68,20 @@ class Budget:
     def _month_key(dt: datetime | None = None) -> str:
         return (dt or datetime.now()).strftime("%Y-%m")
 
+    def records(self) -> list[dict]:
+        """All logged rows (JSON lines), oldest first; unreadable lines skipped."""
+        out = []
+        if self.log_path.exists():
+            with open(self.log_path, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if line:
+                        try:
+                            out.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            continue
+        return out
+
     def month_spent(self) -> float:
         if self._month_spent is None:
             total = 0.0
