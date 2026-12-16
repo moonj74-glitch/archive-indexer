@@ -258,3 +258,16 @@ def test_check_catalog_missing_file(tmp_path, capsys):
     assert main(["--config", str(cfg), "--check", "--json"]) == 1
     result = json.loads(capsys.readouterr().out)
     assert not result["exists"] and any("not found" in p for p in result["problems"])
+
+
+def test_usage_json_machine_readable(tmp_path, capsys):
+    root, cfg = setup(tmp_path)
+    from archive_indexer.cli import main as cli_main
+    review = tmp_path / "out"
+    log = review / "_state" / "usage.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(json.dumps({"time": "2026-12-16T10:00:00", "program": "archive-indexer", "cost_usd": 0.25, "input_tokens": 8, "output_tokens": 4}) + "\n", encoding="utf-8")
+    assert cli_main(["--config", str(cfg), "--usage", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["calls"] == 1 and payload["total_usd"] == 0.25
+    assert payload["by_program"]["archive-indexer"]["output_tokens"] == 4
