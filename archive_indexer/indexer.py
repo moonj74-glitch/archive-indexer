@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import fnmatch
 import io
+import json
 import logging
 import os
 from datetime import datetime
@@ -17,7 +18,7 @@ from pathlib import Path
 from .ai import call_json, is_fatal
 from .budget import Budget, CapReached, cost_of_usage, estimate_cost
 from .extract import Unsupported, extract_text, fit_text
-from .util import atomic_write_json, atomic_write_text, sha256_file
+from .util import atomic_write_json, atomic_write_text, csv_safe, sha256_file
 
 PROGRAM = "archive-indexer"
 MAX_ATTEMPTS = 3
@@ -116,13 +117,45 @@ def find_files(s: Settings) -> list[tuple[Path, Path]]:
 
 
 def load_catalog(path: Path) -> dict[str, dict]:
-    import json
-
     if not path.exists():
         return {}
     with open(path, encoding="utf-8") as fh:
         rows = json.load(fh)
     return {r["path"]: r for r in rows.get("files", [])}
+
+
+def check_catalog(s: Settings) -> dict:
+    """Read-only integrity check of catalog.json. Never writes anything."""
+    cat_path = s.output / "catalog.json"
+    result: dict = {"file": str(cat_path), "exists": cat_path.exists(), "ok": False,
+                    "problems": [], "count": 0, "declared_count": None,
+                    "statuses": {}, "missing_on_disk_unmarked": []}
+    if not cat_path.exists():
+        result["problems"].append("catalog.json not found")
+        return result
+    data = json.loads(cat_path.read_text(encoding="utf-8"))
+    files = data.get("files", [])
+    result["declared_count"] = data.get("count")
+    result["count"] = len(files)
+    if result["declared_count"] != len(files):
+        result["problems"].append(
+            f"declared count {result['declared_count']} != actual entries {len(files)}")
+    seen: set[str] = set()
+    for r in files:
+        p = r.get("path", "")
+        if p in seen:
+            result["problems"].append(f"duplicate path entry: {p}")
+        seen.add(p)
+        status = r.get("status", "?")
+        result["statuses"][status] = result["statuses"].get(status, 0) + 1
+        if status == "indexed":
+            for field in ("title", "kind", "summary"):
+                if not r.get(field):
+                    result["problems"].append(f"{p}: indexed but missing {field}")
+        if "missing_since" not in r and not Path(p).exists():
+            result["missing_on_disk_unmarked"].append(p)
+    result["ok"] = not result["problems"]
+    return result
 
 
 def save_catalog(s: Settings, entries: dict[str, dict]) -> None:
@@ -142,7 +175,8 @@ def save_catalog(s: Settings, entries: dict[str, dict]) -> None:
     w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     w.writeheader()
     for r in rows:
-        w.writerow({**r, "topics": "; ".join(r.get("topics", []))})
+        row = {**r, "topics": "; ".join(r.get("topics", []))}
+        w.writerow({k: csv_safe(v) for k, v in row.items()})
     atomic_write_text(s.output / "catalog.csv", buf.getvalue())
     atomic_write_text(s.output / "CATALOG.md", render_markdown(rows))
 

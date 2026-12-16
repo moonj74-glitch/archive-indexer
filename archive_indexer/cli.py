@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import __version__
 from .budget import Budget
-from .indexer import PROGRAM, Settings, run
+from .indexer import PROGRAM, Settings, check_catalog, run
 from .util import RunLock, load_books, load_toml, setup_logging
 
 
@@ -22,6 +22,8 @@ def main(argv: list[str] | None = None, client=None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="list files and estimated cost; call no API")
     ap.add_argument("--retry-failed", action="store_true", help="try again on files that failed or were declined")
     ap.add_argument("--usage", action="store_true", help="print this month's spend and exit")
+    ap.add_argument("--check", action="store_true", help="read-only integrity check of catalog.json; writes nothing")
+    ap.add_argument("--json", action="store_true", help="with --check, print machine-readable JSON for scripts and AI agents")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--version", action="version", version=f"{PROGRAM} {__version__}")
     args = ap.parse_args(argv)
@@ -35,6 +37,18 @@ def main(argv: list[str] | None = None, client=None) -> int:
         print(json.dumps({"month_spent_usd": round(b.month_spent(), 4),
                           "monthly_cap_usd": s.monthly_cap}, indent=2))
         return 0
+
+    if args.check:
+        result = check_catalog(s)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"{result['file']}: {'OK' if result['ok'] else 'PROBLEMS'}")
+            for p in result["problems"]:
+                print(f"  PROBLEM: {p}")
+            print(f"  {result['count']} entries, statuses: {result['statuses']}, "
+                  f"missing on disk (unmarked): {len(result['missing_on_disk_unmarked'])}")
+        return 0 if result["ok"] else 1
 
     books = load_books(s.books_file)
     try:
