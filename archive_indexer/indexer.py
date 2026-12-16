@@ -222,8 +222,12 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
     entries = load_catalog(cat_path)
     files = find_files(s)
     counts = {"seen": len(files), "indexed": 0, "unchanged": 0, "skipped": 0,
-              "failed": 0, "would_index": 0, "estimated_usd": 0.0, "spent_usd": 0.0,
+              "failed": 0, "duplicates": 0, "would_index": 0, "estimated_usd": 0.0, "spent_usd": 0.0,
               "stopped_by_cap": ""}
+    # Content-hash index of already-cataloged files: identical bytes under a new name
+    # are marked duplicate instead of re-sent to the API.
+    digest_index = {e.get("sha256"): p for p, e in entries.items()
+                    if e.get("status") == "indexed" and e.get("sha256")}
     budget = Budget(s.state / "usage.jsonl", s.monthly_cap, s.run_cap)
     book_codes = [b["code"] for b in books]
     system = SYSTEM.format(books="\n".join(
@@ -251,6 +255,15 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             # Same content, only the timestamp moved: keep the old entry.
             old.update(modified=modified, size_bytes=st.st_size)
             counts["unchanged"] += 1
+            continue
+        dup = digest_index.get(digest)
+        if dup and dup != key:
+            entries[key] = {"path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
+                            "filename": fp.name, "ext": fp.suffix.lower(), "size_bytes": st.st_size,
+                            "modified": modified, "sha256": digest,
+                            "status": "duplicate", "duplicate_of": dup,
+                            "note": "identical content already cataloged"}
+            counts["duplicates"] += 1
             continue
 
         base = {"path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
@@ -328,6 +341,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                             "topics": [t.strip() for t in d.get("topics", []) if t.strip()][:8],
                             "year": d.get("year", ""), "version_hint": d.get("version_hint", "")}
             counts["indexed"] += 1
+            digest_index[digest] = key  # later same-content files in this run become duplicates
             log.info("indexed %s ($%.4f)", fp, cost)
         save_catalog(s, entries)  # after every file, so a stop loses nothing
 

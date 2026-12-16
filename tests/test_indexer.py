@@ -271,3 +271,27 @@ def test_usage_json_machine_readable(tmp_path, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["calls"] == 1 and payload["total_usd"] == 0.25
     assert payload["by_program"]["archive-indexer"]["output_tokens"] == 4
+
+
+def test_fake_duplicate_is_marked_not_rebilled_and_resume_is_stable(tmp_path):
+    root, cfg = setup(tmp_path)
+    # fake duplicate: identical bytes under a new name
+    (root / "a-copy.txt").write_bytes((root / "a.txt").read_bytes(), encoding="utf-8") if False else (root / "a-copy.txt").write_text((root / "a.txt").read_text(encoding="utf-8"), encoding="utf-8")
+    client = FakeClient(GOOD)
+    assert main(["--config", str(cfg)], client=client) == 0
+    first_calls = len(client.calls)
+    cat = read_catalog(tmp_path)
+    pair = [f for f in cat["files"] if f["filename"] in ("a.txt", "a-copy.txt")]
+    statuses = sorted(f["status"] for f in pair)
+    assert statuses == ["duplicate", "indexed"]
+    dup = next(f for f in pair if f["status"] == "duplicate")
+    orig = next(f for f in pair if f["status"] == "indexed")
+    assert dup["duplicate_of"] == orig["path"]
+    # duplicate cost no API call: 3 originals indexed, 1 duplicate skipped
+    assert first_calls == 3 and cat["count"] == 4
+    # second run: nothing re-sent, record IDs stable
+    client2 = FakeClient(GOOD)
+    assert main(["--config", str(cfg)], client=client2) == 0
+    assert len(client2.calls) == 0
+    cat2 = read_catalog(tmp_path)
+    assert {f["path"] for f in cat2["files"]} == {f["path"] for f in cat["files"]}
