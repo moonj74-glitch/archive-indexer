@@ -16,6 +16,22 @@ def load_toml(path: Path) -> dict:
         return tomllib.load(fh)
 
 
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def csv_safe(value) -> str:
+    """Neutralize spreadsheet formula injection.
+
+    A cell starting with = + - @ (or a tab/CR) is parsed as a formula by Excel,
+    LibreOffice and Google Sheets. Prefixing with an apostrophe keeps the text
+    intact but inert; the underlying value is unchanged.
+    """
+    text = "" if value is None else str(value)
+    if text.startswith(_FORMULA_PREFIXES):
+        return "'" + text
+    return text
+
+
 def load_books(path: Path) -> list[dict]:
     data = load_toml(path)
     books = []

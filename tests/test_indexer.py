@@ -216,3 +216,45 @@ def test_bad_key_stops_run_without_marking_files(tmp_path):
     assert main(["--config", str(cfg)], client=FakeClient(AuthenticationError("invalid x-api-key"))) == 3
     assert not (tmp_path / "out" / "catalog.json").exists() or \
         all(f["status"] != "error" for f in read_catalog(tmp_path)["files"])
+
+
+def test_catalog_csv_neutralizes_formula_injection(tmp_path, capsys):
+    import csv as csvmod
+    root, cfg = setup(tmp_path)
+    evil = {**GOOD, "title": "=HYPERLINK(\"http://evil\",\"x\")", "summary": "+cmd"}
+    assert main(["--config", str(cfg)], client=FakeClient(evil)) == 0
+    capsys.readouterr()
+    with open(tmp_path / "out" / "catalog.csv", encoding="utf-8") as fh:
+        rows = list(csvmod.DictReader(fh))
+    for r in rows:
+        assert r["title"] == "'=HYPERLINK(\"http://evil\",\"x\")"
+        assert r["summary"] == "'+cmd"
+        for v in r.values():
+            assert not (v or "").startswith(("=", "+", "@", "\t", "\r")) or v.startswith("'")
+
+
+def test_check_catalog_ok_then_broken(tmp_path, capsys):
+    root, cfg = setup(tmp_path)
+    assert main(["--config", str(cfg)], client=FakeClient(GOOD)) == 0
+    capsys.readouterr()
+    assert main(["--config", str(cfg), "--check", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] and result["count"] == 3 and result["statuses"] == {"indexed": 3}
+
+    cat = tmp_path / "out" / "catalog.json"
+    data = json.loads(cat.read_text(encoding="utf-8"))
+    data["count"] = 99
+    data["files"].append(dict(data["files"][0]))  # duplicate path
+    cat.write_text(json.dumps(data), encoding="utf-8")
+    assert main(["--config", str(cfg), "--check", "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert not result["ok"]
+    assert any("declared count" in p for p in result["problems"])
+    assert any("duplicate path" in p for p in result["problems"])
+
+
+def test_check_catalog_missing_file(tmp_path, capsys):
+    root, cfg = setup(tmp_path)
+    assert main(["--config", str(cfg), "--check", "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert not result["exists"] and any("not found" in p for p in result["problems"])
