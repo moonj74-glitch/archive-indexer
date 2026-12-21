@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from . import __version__
@@ -29,7 +30,11 @@ def main(argv: list[str] | None = None, client=None) -> int:
     args = ap.parse_args(argv)
 
     cfg_path = Path(args.config).resolve()
-    s = Settings(load_toml(cfg_path), cfg_path.parent)
+    try:
+        s = Settings(load_toml(cfg_path), cfg_path.parent)
+    except RuntimeError as e:
+        print(e, file=sys.stderr or sys.stdout)
+        return 2
     log = setup_logging(s.state / "archive-indexer.log", args.verbose)
 
     if args.usage:

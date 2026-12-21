@@ -60,7 +60,14 @@ def atomic_write_text(path: Path, text: str) -> None:
         fh.write(text)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    for wait in (0.1, 0.2, 0.5, 1, 2, None):  # Dropbox or a virus scanner may have it open for a moment
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)
 
 
 def atomic_write_json(path: Path, data) -> None:
@@ -68,28 +75,37 @@ def atomic_write_json(path: Path, data) -> None:
 
 
 class RunLock:
-    """Stops two runs (say, Task Scheduler firing twice) from overlapping.
-    A lock older than stale_hours is treated as left over from a crash."""
+    """Stops two runs (say, Task Scheduler firing twice) from overlapping. The system holds the lock for as long
+    as the run lives, however long that is, and lets go if it crashes. The small file stays; that is normal."""
 
-    def __init__(self, path: Path, stale_hours: float = 12):
+    def __init__(self, path: Path):
         self.path = path
-        self.stale = stale_hours * 3600
-        self.held = False
+        self.fh = None
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self.path.exists() and time.time() - self.path.stat().st_mtime < self.stale:
-            raise RuntimeError(f"another run is going (lock file {self.path}); try again later")
-        self.path.write_text(str(os.getpid()), encoding="utf-8")
-        self.held = True
+        fh = open(self.path, "a+b")
+        try:
+            if os.name == "nt":  # pragma: no cover
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            raise RuntimeError(f"another run is going (lock file {self.path}); try again later") from None
+        self.fh = fh
         return self
 
     def __exit__(self, *exc):
-        if self.held:
-            try:
-                self.path.unlink()
-            except FileNotFoundError:
-                pass
+        if self.fh is not None:
+            if os.name == "nt":  # pragma: no cover
+                import msvcrt
+                self.fh.seek(0)
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+            self.fh.close()
         return False
 
 

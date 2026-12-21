@@ -8,6 +8,7 @@ import pytest
 
 from archive_indexer.cli import main
 from archive_indexer.extract import extract_text, fit_text
+from archive_indexer.util import RunLock
 from tests.fakes import FakeClient, write_pdf
 
 GOOD = {"title": "The Excluded Middle, Chapter 1", "kind": "book chapter", "book_code": "TEM",
@@ -73,7 +74,7 @@ def test_indexes_all_and_writes_catalog(tmp_path):
     assert len(client.calls) == 3
     call = client.calls[0]
     assert call["model"] == "claude-opus-5-5"
-    assert call["fallbacks"] == "default"
+    assert call["fallbacks"] == [{"model": "claude-opus-5", "max_tokens": 16000}]
     assert call["output_config"]["format"]["type"] == "json_schema"
     assert "TEM" in call["output_config"]["format"]["schema"]["properties"]["book_code"]["enum"]
     md = (tmp_path / "out" / "CATALOG.md").read_text(encoding="utf-8")
@@ -174,9 +175,13 @@ def test_unknown_book_code_is_dropped(tmp_path):
 def test_lock_blocks_overlapping_run(tmp_path):
     _, cfg = setup(tmp_path)
     lock = tmp_path / "out" / "_state" / "run.lock"
-    lock.parent.mkdir(parents=True)
-    lock.write_text("123")
-    assert main(["--config", str(cfg)], client=FakeClient(GOOD)) == 2
+    client = FakeClient(GOOD)
+    with RunLock(lock):
+        os.utime(lock, (1, 1))  # a run that has been going for days still holds it
+        assert main(["--config", str(cfg)], client=client) == 2
+    assert client.calls == []
+    assert lock.exists()  # a file left behind by a crash blocks nobody
+    assert main(["--config", str(cfg)], client=client) == 0
 
 
 def test_missing_files_are_marked_not_removed(tmp_path):

@@ -1,6 +1,7 @@
 """Read text out of .docx, .pdf, .txt, .md and .srt files (read-only)."""
 from __future__ import annotations
 
+import codecs
 from pathlib import Path
 
 TEXT_EXTS = {".txt", ".md", ".markdown", ".srt", ".vtt"}
@@ -14,11 +15,13 @@ def extract_text(path: Path) -> str:
     ext = path.suffix.lower()
     if ext in TEXT_EXTS:
         raw = path.read_bytes()
-        for enc in ("utf-8-sig", "utf-16"):
-            try:
-                return raw.decode(enc)
-            except UnicodeDecodeError:
-                continue
+        # Only text that says it is UTF-16 is read as UTF-16: almost any bytes "decode" as it, into nonsense
+        if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            return raw.decode("utf-16", errors="replace")
+        try:
+            return raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            pass
         return raw.decode("cp1252", errors="replace")
     if ext == ".docx":
         import docx  # python-docx

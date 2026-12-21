@@ -1,0 +1,271 @@
+"""Paying once, keeping what the catalog knows, and reading files as they are. Made-up files, stand-in client."""
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import pytest
+
+from archive_indexer import ai, budget, util
+from archive_indexer.cli import main
+from archive_indexer.extract import extract_text
+from archive_indexer.util import RunLock
+from tests.fakes import FakeClient, usage
+
+GOOD = {"title": "T", "kind": "essay", "book_code": "HIM", "summary": "What it says.", "topics": ["a"], "year": "", "version_hint": ""}
+WORDS = "These are enough words to be worth sending to the model for a description. "
+
+
+@pytest.fixture
+def box(tmp_path, monkeypatch):
+    class Box:
+        docs, out = tmp_path / "docs", tmp_path / "out"
+
+        def config(self, roots=None, claude="", limits=""):
+            text = f"roots = {json.dumps([str(r) for r in roots or [self.docs]])}\noutput_folder = {json.dumps(str(self.out))}\n"
+            (tmp_path / "config.toml").write_text(text + f"[claude]\n{claude}\n[limits]\n{limits}\n")
+
+        def run(self, client=None, *args):
+            return main(["--config", str(tmp_path / "config.toml"), *args], client=client)
+
+        def entry(self, name):
+            return next(f for f in json.loads((self.out / "catalog.json").read_text())["files"] if f["filename"] == name)
+
+        def spent(self):
+            p = self.out / "_state" / "usage.jsonl"
+            return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+    b = Box()
+    b.docs.mkdir()
+    (tmp_path / "books.toml").write_text('[[books]]\ncode = "HIM"\ntitle = "Held in Motion"\n')
+    b.config()
+    monkeypatch.setattr(util.time, "sleep", lambda s: None)
+    return b
+
+
+def error(status):
+    e = RuntimeError("no")
+    e.status_code = status
+    return e
+
+
+# ---- paying
+
+def test_an_answer_that_cannot_be_used_is_paid_for_three_times_at_most(box):
+    (box.docs / "a.txt").write_text(WORDS)
+    client = FakeClient("not json")
+    for _ in range(6):
+        box.run(client)
+    assert len(client.calls) == 3
+    box.run(client, "--retry-failed")
+    assert len(client.calls) == 4
+    (box.docs / "a.txt").write_text(WORDS + "changed")  # a new version starts afresh
+    box.run(client)
+    assert len(client.calls) == 5
+
+
+def test_the_most_a_call_can_cost_covers_the_fallback_and_the_longest_answer():
+    most = budget.estimate_cost("claude-opus-5-5", "")
+    assert most == pytest.approx((16000 * (20 + 25) + 2000 * (4 + 5) * 1.25) / 1e6)
+    assert budget.estimate_cost("claude-opus-5-5", "é" * 1_000_000, 0, False) >= 2 * 4 * 1.25
+
+
+def test_a_declined_first_try_is_counted():
+    part = lambda m, i, o: NS(model=m, input_tokens=i, output_tokens=o)  # noqa: E731
+    u = NS(input_tokens=400, output_tokens=200, iterations=[part("claude-opus-5-5", 500, 9000), part("claude-opus-5", 400, 200)])
+    assert budget.cost_of_usage("claude-opus-5", u) == pytest.approx((500 * 4 + 9000 * 20 + 400 * 5 + 200 * 25) / 1e6)
+
+
+def test_a_call_that_broke_off_is_counted_at_its_most(box):
+    (box.docs / "a.txt").write_text(WORDS)
+    box.run(FakeClient(RuntimeError("cut")))
+    [row] = box.spent()
+    assert row["cost_usd"] > 0.7 and "cost unknown (RuntimeError)" in row["note"]
+
+
+@pytest.mark.parametrize("status", [400, 429, 503, 529])
+def test_a_call_that_was_turned_away_costs_nothing(box, status):
+    (box.docs / "a.txt").write_text(WORDS)
+    box.run(FakeClient(error(status)))
+    assert box.spent() == [] and not list((box.out / "_state").glob("*.pending.json"))
+
+
+def test_a_run_that_died_during_a_call_is_counted_by_the_next(box):
+    (box.docs / "a.txt").write_text(WORDS)
+
+    class PowerCut(BaseException):
+        pass
+
+    client = FakeClient(GOOD)
+    client.messages.create = lambda **k: (_ for _ in ()).throw(PowerCut())
+    with pytest.raises(PowerCut):
+        box.run(client)
+    assert box.spent() == []
+    box.run(FakeClient(GOOD), "--dry-run")
+    assert box.spent() == []  # a dry run changes nothing
+    box.run(FakeClient(GOOD))
+    first, second = box.spent()
+    assert "earlier run stopped" in first["note"] and first["cost_usd"] > 0.7 > second["cost_usd"]
+    box.run(FakeClient(GOOD))
+    assert len(box.spent()) == 2
+
+
+@pytest.mark.parametrize("claude,limits", [("", "monthly_cap_usd = nan"), ("", "per_run_cap_usd = nan"), ("", "per_run_cap_usd = -1"),
+                                           ("", 'monthly_cap_usd = "x"'), ("", "max_files_per_run = -1"), ("max_chars_per_file = 0", ""),
+                                           ('model = "claude-next-9"', "")])
+def test_settings_that_would_lift_a_limit_are_refused(box, claude, limits):
+    (box.docs / "a.txt").write_text(WORDS)
+    box.config(claude=claude, limits=limits)
+    client = FakeClient(GOOD)
+    assert box.run(client) == 2 and client.calls == []
+
+
+def test_an_answer_from_an_unpriced_model_stops_the_run(box):
+    for n in "ab":
+        (box.docs / f"{n}.txt").write_text(WORDS + n)
+    client = FakeClient(GOOD)
+    real = client.messages.create
+    client.messages.create = lambda **k: NS(**{**vars(real(**k)), "model": "claude-surprise-1"})
+    box.run(client)
+    assert len(client.calls) == 1 and box.entry("a.txt")["status"] == "indexed"
+    assert box.spent()[0]["cost_usd"] > 0.7
+
+
+def test_damaged_lines_in_the_usage_log(tmp_path, caplog):
+    log = tmp_path / "usage.jsonl"
+    b = budget.Budget(log, 100, 20)
+    b.record(program="p", item="i", model="m", usage=usage(), cost=1.5)
+    log.write_text(log.read_text() + '[1]\n{"cost_usd": NaN}\n{}\n{"cut sho')
+    budget.Budget(log, 100, 20).record(program="p", item="i", model="m", usage=usage(), cost=2.0)
+    util.setup_logging(tmp_path / "x.log").propagate = True
+    assert budget.Budget(log, 100, 20).month_spent() == 3.5
+    assert "4 line(s)" in caplog.text
+
+
+def test_the_real_client_does_not_retry_by_itself(monkeypatch):
+    pytest.importorskip("anthropic")
+    monkeypatch.setenv(ai.KEY_ENV, "test-key")
+    assert ai.make_client().max_retries == 0
+
+
+# ---- keeping what the catalog knows
+
+def test_a_failed_update_keeps_the_earlier_description_and_says_so(box):
+    f = box.docs / "a.txt"
+    f.write_text(WORDS)
+    box.run(FakeClient(GOOD))
+    for answer in (error(529), "REFUSE", "not json"):
+        f.write_text(f.read_text() + "more")
+        box.run(FakeClient(answer))
+        e = box.entry("a.txt")
+        assert e["summary"] == GOOD["summary"] and e["description_is_for_earlier_version"] and e["status"] != "indexed"
+    assert "changed since this description" in (box.out / "CATALOG.md").read_text()
+    box.run(FakeClient(GOOD), "--retry-failed")
+    assert box.entry("a.txt")["status"] == "indexed" and "description_is_for_earlier_version" not in box.entry("a.txt")
+
+
+def test_a_copy_gets_its_own_description_when_the_original_changes(box):
+    (box.docs / "a.txt").write_text(WORDS)
+    (box.docs / "b.txt").write_text(WORDS)
+    box.run(FakeClient(GOOD))
+    assert box.entry("b.txt")["duplicate_of"].endswith("a.txt")
+    assert "The same file as" in (box.out / "CATALOG.md").read_text()
+    client = FakeClient(GOOD)
+    box.run(client)
+    assert client.calls == []
+    (box.docs / "a.txt").write_text(WORDS + "now different")
+    box.run(client)
+    assert box.entry("b.txt")["status"] == "indexed" and len(client.calls) == 2
+
+
+def test_only_folders_that_were_looked_at_can_have_missing_files(box, tmp_path):
+    other = tmp_path / "docs2"
+    other.mkdir()
+    (other / "b.txt").write_text(WORDS)
+    (box.docs / "a.txt").write_text(WORDS + "a")
+    box.config([box.docs, other])
+    box.run(FakeClient(GOOD))
+    box.config([box.docs])
+    box.run(FakeClient(GOOD))
+    assert "missing_since" not in box.entry("b.txt")
+
+
+def test_a_folder_that_cannot_be_opened_does_not_lose_its_files(box, monkeypatch):
+    (box.docs / "sub").mkdir()
+    (box.docs / "sub" / "a.txt").write_text(WORDS)
+    box.run(FakeClient(GOOD))
+    real = os.scandir
+
+    def locked(path="."):
+        if Path(path).name == "sub":
+            raise PermissionError(13, "no", str(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", locked)
+    box.run(FakeClient(GOOD))
+    assert "missing_since" not in box.entry("a.txt")
+
+
+def test_one_file_that_vanishes_or_is_locked_does_not_stop_the_rest(box, monkeypatch):
+    for n in "abc":
+        (box.docs / f"{n}.txt").write_text(WORDS + n)
+    from archive_indexer import indexer
+    real_find, real_hash = indexer.find_files, indexer.sha256_file
+
+    def find(*a):
+        found = real_find(*a)
+        (box.docs / "a.txt").unlink()
+        return found
+
+    monkeypatch.setattr(indexer, "find_files", find)
+    monkeypatch.setattr(indexer, "sha256_file", lambda p: (_ for _ in ()).throw(PermissionError("open")) if p.name == "b.txt" else real_hash(p))
+    client = FakeClient(GOOD)
+    assert box.run(client) == 0
+    assert len(client.calls) == 1 and box.entry("c.txt")["status"] == "indexed"
+
+
+def test_folders_inside_each_other_list_a_file_once(box, capsys):
+    (box.docs / "sub").mkdir()
+    (box.docs / "sub" / "a.txt").write_text(WORDS)
+    box.config([box.docs, box.docs / "sub"])
+    client = FakeClient(RuntimeError("cut"))
+    box.run(client)
+    assert len(client.calls) == 1 and json.loads(capsys.readouterr().out)["seen"] == 1
+
+
+def test_the_spreadsheet_being_open_in_excel_stops_nothing(box, monkeypatch):
+    for n in "ab":
+        (box.docs / f"{n}.txt").write_text(WORDS + n)
+    real = os.replace
+    monkeypatch.setattr(util.os, "replace", lambda a, b: (_ for _ in ()).throw(PermissionError("open in Excel"))
+                        if str(b).endswith(".csv") else real(a, b))
+    client = FakeClient(GOOD)
+    assert box.run(client) == 0 and len(client.calls) == 2 and box.entry("b.txt")["status"] == "indexed"
+
+
+@pytest.mark.parametrize("text", ["{cut", "[]", "{}", '{"files": {}}', '{"files": ["x"]}'])
+def test_check_names_a_damaged_catalog_and_leaves_it(box, capsys, text):
+    box.out.mkdir()
+    (box.out / "catalog.json").write_text(text)
+    assert box.run(None, "--check", "--json") == 1
+    assert "damaged" in json.loads(capsys.readouterr().out)["problems"][0]
+    assert (box.out / "catalog.json").read_text() == text
+
+
+# ---- reading files, and one run at a time
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16", "cp1252"])
+def test_text_is_read_as_it_was_saved(tmp_path, encoding):
+    f = tmp_path / "a.txt"
+    for text in ("It’s a café – “quotes”.", "It’s a café – “quotes”. "):  # odd and even lengths
+        f.write_bytes(text.encode(encoding))
+        assert extract_text(f) == text
+
+
+def test_the_lock_lasts_as_long_as_the_run(tmp_path):
+    with RunLock(tmp_path / "l"):
+        os.utime(tmp_path / "l", (1, 1))
+        with pytest.raises(RuntimeError, match="another run"):
+            RunLock(tmp_path / "l").__enter__()
+    with RunLock(tmp_path / "l"):
+        pass

@@ -17,7 +17,9 @@ It runs in the background on the Claude API, using your monthly API credits. It 
 3. Sends each new or changed file to Claude and saves the catalog after every file, so a stopped run loses nothing and the next run picks up where it left off.
 4. Stops when it reaches your per-run or monthly spending cap.
 
-Files that can't be read (a scanned PDF with no text, an old `.doc`) are still listed, with a note saying why. Files that disappear from disk stay in the catalog, marked `missing_since`.
+Files that can't be read (a scanned PDF with no text, an old `.doc`) are still listed, with a note saying why. Files that disappear from disk stay in the catalog, marked `missing_since`. If a folder can't be opened, its files are left as they are.
+
+A file with exactly the same contents as another is listed as a `duplicate` of it and isn't paid for. If the original changes later, the copy gets its own description. If a changed file can't be described yet, the catalog keeps the earlier description and says it is for the earlier version. If `catalog.csv` is open in Excel, it is updated on a later save; `catalog.json` always is.
 
 ## Set up (once)
 
@@ -67,7 +69,7 @@ schtasks /Create /TN "Archive Indexer" /SC DAILY /ST 02:00 /TR "\"%LOCALAPPDATA%
 
 Change the `pythonw.exe` path to match your Python (`where pythonw` shows it). The PC has to be on at that time. In Task Scheduler you can also tick "Run task as soon as possible after a scheduled start is missed".
 
-Two runs never overlap: a second one exits right away while the first is going.
+Two runs never overlap: a second one exits right away while the first is going, however long that takes.
 
 ## Spending caps
 
@@ -77,11 +79,11 @@ In `config.toml`, under `[limits]`:
 - `per_run_cap_usd`: one run stops here
 - `max_files_per_run`: optional limit on files per run
 
-Before each call it estimates the cost and won't start a call that could pass either cap. After each call the real cost is written to `_state/usage.jsonl` (time, file, tokens, dollars), which is what the monthly total is counted from.
+Before each call it works out the most that call could cost and won't start one that could pass either cap. That is on the high side on purpose: about $0.75 or more for each file with Claude Opus 5.5, though a typical file costs a few cents. `--dry-run` adds up those highest amounts, so expect the real cost to be much lower. After each call the real cost is written to `_state/usage.jsonl` (time, file, tokens, dollars), which is what the monthly total is counted from. A declined first try is counted as well as the answer. If a call breaks off, or the PC stops in the middle of one, the most it could have cost is counted; the real figure is in the Claude Console. A model with no listed price is refused.
 
 Prices used (per million tokens): Claude Opus 5.5 $4 in, $20 out. The model, effort level and the most text sent per file are set under `[claude]`. Very long files (over 400,000 characters by default) are sent as their start, middle and end, and the catalog marks them `partial`.
 
-If a request is declined by Claude's safety checks, the API retries it once on a fallback model inside the same call. If it is still declined, the file is marked `declined` and not tried again unless you use `--retry-failed`. Network and overload errors are retried automatically on the next run, up to 3 times. A wrong or missing API key, or an empty credit balance, stops the run at once without marking any file.
+If a request is declined by Claude's safety checks, the API retries it once on Claude Opus 5 inside the same call. If it is still declined, the file is marked `declined` and not tried again unless you use `--retry-failed`. Network and overload errors, and answers that can't be used, are tried again on the next run, up to 3 times in all. A wrong or missing API key, or an empty credit balance, stops the run at once without marking any file.
 
 ## Book codes
 
@@ -90,7 +92,7 @@ If a request is declined by Claude's safety checks, the API retries it once on a
 ## Files it writes
 
 In `output_folder`: `catalog.json`, `catalog.csv`, `CATALOG.md`.
-In `_state` (inside the output folder unless you set `state_folder`): `usage.jsonl`, `archive-indexer.log`, and a `run.lock` while running.
+In `_state` (inside the output folder unless you set `state_folder`): `usage.jsonl`, `archive-indexer.log`, and `run.lock` (it stays there; that is normal).
 
 ## Tests
 

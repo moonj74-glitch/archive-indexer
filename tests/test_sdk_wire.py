@@ -51,7 +51,7 @@ def test_request_shape_through_real_sdk(monkeypatch):
         path, headers, body = SEEN[-1]
         assert path.startswith("/v1/messages")
         assert FALLBACK_BETA in headers.get("anthropic-beta", "")
-        assert body["fallbacks"] == "default"
+        assert body["fallbacks"] == [{"model": "claude-opus-5", "max_tokens": 16000}]
         assert body["output_config"]["effort"] == "medium"
         assert body["output_config"]["format"]["type"] == "json_schema"
         assert "thinking" not in body and "temperature" not in body

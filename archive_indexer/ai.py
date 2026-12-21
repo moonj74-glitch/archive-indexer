@@ -5,6 +5,8 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from .budget import MAX_TOKENS, attempts
+
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 
@@ -31,8 +33,9 @@ def make_client(key_env: str = KEY_ENV):
 
     key = os.environ.get(key_env, "").strip()
     if key:
-        return anthropic.Anthropic(api_key=key, max_retries=4, timeout=900.0)
-    return anthropic.Anthropic(max_retries=4, timeout=900.0)
+        # No retries inside the library: each try could cost money, so a failed file waits for the next run.
+        return anthropic.Anthropic(api_key=key, max_retries=0, timeout=900.0)
+    return anthropic.Anthropic(max_retries=0, timeout=900.0)
 
 
 def is_fatal(e: Exception) -> bool:
@@ -40,6 +43,14 @@ def is_fatal(e: Exception) -> bool:
     name = type(e).__name__
     return name in ("AuthenticationError", "PermissionDeniedError") or \
         "resolve authentication" in str(e) or "credit balance" in str(e).lower()
+
+
+def cost_nothing(e: Exception) -> bool:
+    """Was the call surely turned away before any work (too many requests, overloaded, bad request, no connection)?"""
+    status = getattr(e, "status_code", None)
+    if isinstance(status, int) and status >= 400:
+        return status < 500 or status in (503, 529)
+    return is_fatal(e) or type(getattr(e, "__cause__", None)).__name__ in ("ConnectError", "ConnectTimeout")
 
 
 def call_json(
@@ -50,7 +61,7 @@ def call_json(
     system: str,
     user_text: str,
     schema: dict,
-    max_tokens: int = 16000,
+    max_tokens: int = MAX_TOKENS,
     use_fallbacks: bool = True,
 ) -> AIResult:
     """Ask Claude for JSON matching `schema`. Never raises on a refusal."""
@@ -64,11 +75,12 @@ def call_json(
             "format": {"type": "json_schema", "schema": schema},
         },
     )
-    if use_fallbacks:
-        # If a safety classifier declines, the API retries on a fallback
-        # model inside the same call instead of returning nothing.
+    others = attempts(model, use_fallbacks)[1:]
+    if others:
+        # If a safety classifier declines, the API retries on this model
+        # inside the same call instead of returning nothing.
         kwargs["betas"] = [FALLBACK_BETA]
-        kwargs["fallbacks"] = "default"
+        kwargs["fallbacks"] = [{"model": m, "max_tokens": max_tokens} for m in others]
         response = client.beta.messages.create(**kwargs)
     else:
         response = client.messages.create(**kwargs)
