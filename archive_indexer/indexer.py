@@ -265,6 +265,11 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
     # are marked duplicate instead of re-sent to the API.
     digest_index = {e.get("sha256"): p for p, e in entries.items()
                     if e.get("status") == "indexed" and e.get("sha256")}
+    # Content that was already sent and could not be described (declined, or an answer that
+    # could not be used). An identical copy under another name points to it and is not sent again;
+    # --retry-failed retries the original, and the copy follows whatever the original becomes.
+    tried_index = {e.get("sha256"): p for p, e in entries.items()
+                   if e.get("status") in ("declined", "error") and e.get("sha256")}
     budget = Budget(s.state / "usage.jsonl", s.monthly_cap, s.run_cap)
     try:
         for m in attempts(s.model, s.use_fallbacks):
@@ -314,6 +319,15 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             old.update(modified=modified, size_bytes=st.st_size)
             counts["unchanged"] += 1
             continue
+        if old and old.get("sha256") == digest and not retry_failed and (
+                old.get("status") == "declined"
+                or (old.get("status") == "error" and old.get("attempts", 1) >= MAX_ATTEMPTS)):
+            # Same content, only the timestamp moved (a sync program or a backup touched it).
+            # A declined file, or one already tried MAX_ATTEMPTS times, is not paid for again
+            # just because its date changed. --retry-failed or a real edit sends it again.
+            old.update(modified=modified, size_bytes=st.st_size)
+            counts["unchanged"] += 1
+            continue
         dup = digest_index.get(digest)
         if dup and dup != key and entries.get(dup, {}).get("sha256") == digest:
             entries[key] = {"path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
@@ -321,6 +335,15 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                             "modified": modified, "sha256": digest,
                             "status": "duplicate", "duplicate_of": dup,
                             "note": "identical content already cataloged"}
+            counts["duplicates"] += 1
+            continue
+        tried = tried_index.get(digest)
+        if tried and tried != key and entries.get(tried, {}).get("sha256") == digest:
+            entries[key] = {"path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
+                            "filename": fp.name, "ext": fp.suffix.lower(), "size_bytes": st.st_size,
+                            "modified": modified, "sha256": digest,
+                            "status": "duplicate", "duplicate_of": tried,
+                            "note": "identical content to a file that could not be described yet; not sent again"}
             counts["duplicates"] += 1
             continue
 
@@ -381,6 +404,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                 raise
             entries[key] = {**base, **earlier, "status": "error", "attempts": tries + 1,
                             "note": f"API call failed: {type(e).__name__}: {e}"}
+            tried_index.setdefault(digest, key)
             counts["failed"] += 1
             log.error("API call failed for %s: %s", fp, e)
             save_catalog(s, entries)
@@ -403,6 +427,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             if status == "error":
                 entries[key]["attempts"] = tries + 1
             counts["failed"] += 1
+            tried_index.setdefault(digest, key)  # later identical copies in this run point here
         else:
             d = res.data
             code = d.get("book_code", "")

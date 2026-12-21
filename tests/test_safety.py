@@ -1,6 +1,7 @@
 """Paying once, keeping what the catalog knows, and reading files as they are. Made-up files, stand-in client."""
 import json
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -269,3 +270,65 @@ def test_the_lock_lasts_as_long_as_the_run(tmp_path):
             RunLock(tmp_path / "l").__enter__()
     with RunLock(tmp_path / "l"):
         pass
+
+
+# ---- not paying again for content that was already tried (Claude Duet, 2026-12-21)
+
+def _touch(path, step):
+    t = time.time() + 100 * step
+    os.utime(path, (t, t))
+
+
+def test_a_declined_file_is_not_paid_for_again_when_only_its_date_changes(box):
+    f = box.docs / "a.txt"
+    f.write_text(WORDS)
+    client = FakeClient("REFUSE")
+    box.run(client)
+    for step in range(1, 4):  # a sync program or a backup touches the file
+        _touch(f, step)
+        box.run(client)
+    assert len(client.calls) == 1
+    assert box.entry("a.txt")["status"] == "declined"
+    box.run(client, "--retry-failed")  # asking still sends it
+    assert len(client.calls) == 2
+
+
+def test_an_unusable_answer_stays_at_three_payments_when_the_date_keeps_changing(box):
+    f = box.docs / "a.txt"
+    f.write_text(WORDS)
+    client = FakeClient("not json")
+    for step in range(1, 7):
+        _touch(f, step)
+        box.run(client)
+    assert len(client.calls) == 3
+    f.write_text(WORDS + "changed")  # a real edit is new content and starts afresh
+    box.run(client)
+    assert len(client.calls) == 4
+
+
+def test_identical_copies_of_content_that_could_not_be_described_are_sent_once(box):
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (box.docs / name).write_text(WORDS)
+    client = FakeClient("REFUSE")
+    box.run(client)
+    assert len(client.calls) == 1
+    assert box.entry("a.txt")["status"] == "declined"
+    for name in ("b.txt", "c.txt"):
+        e = box.entry(name)
+        assert e["status"] == "duplicate" and e["duplicate_of"].endswith("a.txt")
+    # Retrying sends the one original; when it is described, the copies point to a described file.
+    good = FakeClient(GOOD)
+    box.run(good, "--retry-failed")
+    assert len(good.calls) == 1
+    assert box.entry("a.txt")["status"] == "indexed"
+    assert box.entry("b.txt")["status"] == "duplicate"
+
+
+def test_copies_of_an_unusable_answer_share_its_three_tries(box):
+    for name in ("a.txt", "b.txt"):
+        (box.docs / name).write_text(WORDS)
+    client = FakeClient("not json")
+    for _ in range(6):
+        box.run(client)
+    assert len(client.calls) == 3
+    assert box.entry("b.txt")["status"] == "duplicate"

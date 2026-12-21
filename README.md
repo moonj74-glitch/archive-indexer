@@ -83,7 +83,7 @@ Before each call it works out the most that call could cost and won't start one 
 
 Prices used (per million tokens): Claude Opus 5.5 $4 in, $20 out. The model, effort level and the most text sent per file are set under `[claude]`. Very long files (over 400,000 characters by default) are sent as their start, middle and end, and the catalog marks them `partial`.
 
-If a request is declined by Claude's safety checks, the API retries it once on Claude Opus 5 inside the same call. If it is still declined, the file is marked `declined` and not tried again unless you use `--retry-failed`. Network and overload errors, and answers that can't be used, are tried again on the next run, up to 3 times in all. A wrong or missing API key, or an empty credit balance, stops the run at once without marking any file.
+If a request is declined by Claude's safety checks, the API retries it once on Claude Opus 5 inside the same call. If it is still declined, the file is marked `declined` and not tried again unless you use `--retry-failed`. Network and overload errors, and answers that can't be used, are tried again on the next run, up to 3 times in all. A file whose date changes but whose contents don't (a sync program or a backup touching it) is not sent again for that, and an identical copy of a file that was declined or failed is listed as its `duplicate` instead of being paid for separately. A wrong or missing API key, or an empty credit balance, stops the run at once without marking any file.
 
 ## Book codes
 
