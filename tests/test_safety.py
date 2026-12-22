@@ -373,3 +373,37 @@ def test_a_copy_of_an_unusable_answer_keeps_the_tries_already_spent(box):
     for _ in range(3):
         box.run(client)
     assert len(client.calls) == 3  # the copy inherits the three tries; no fresh round of payments
+
+
+def test_when_a_declined_original_comes_back_the_two_copies_are_sent_once(box):
+    (box.docs / "a.txt").write_text(WORDS)
+    (box.docs / "b.txt").write_text(WORDS)
+    box.run(FakeClient("REFUSE"))
+    (box.docs / "a.txt").unlink()
+    good = FakeClient(GOOD)
+    box.run(good)  # the copy takes over
+    assert box.entry("b.txt")["status"] == "declined"
+    (box.docs / "a.txt").write_text(WORDS)  # the original is put back (a restore gives it a new date)
+    box.run(good)  # an unasked run pays for neither
+    assert good.calls == []
+    box.run(good, "--retry-failed")  # asking sends that content once, not once per copy
+    assert len(good.calls) == 1
+    statuses = sorted(box.entry(n)["status"] for n in ("a.txt", "b.txt"))
+    assert statuses == ["duplicate", "indexed"]
+    box.run(good)
+    assert len(good.calls) == 1
+
+
+def test_when_an_unusable_original_comes_back_the_three_tries_stay_shared(box):
+    (box.docs / "a.txt").write_text(WORDS)
+    (box.docs / "b.txt").write_text(WORDS)
+    client = FakeClient("not json")
+    box.run(client)
+    assert len(client.calls) == 1
+    (box.docs / "a.txt").unlink()
+    box.run(client)  # the copy takes over with the one try spent, and tries again
+    assert len(client.calls) == 2
+    (box.docs / "a.txt").write_text(WORDS)  # the original is put back
+    for _ in range(4):
+        box.run(client)
+    assert len(client.calls) == 3  # one more try for that content, not one per copy
