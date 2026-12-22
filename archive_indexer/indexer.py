@@ -268,8 +268,10 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
     # Content that was already sent and could not be described (declined, or an answer that
     # could not be used). An identical copy under another name points to it and is not sent again;
     # --retry-failed retries the original, and the copy follows whatever the original becomes.
+    # Only files still on disk can stand for their content: a copy never points to a gone file.
+    on_disk = {str(fp) for _, fp in files}
     tried_index = {e.get("sha256"): p for p, e in entries.items()
-                   if e.get("status") in ("declined", "error") and e.get("sha256")}
+                   if e.get("status") in ("declined", "error") and e.get("sha256") and p in on_disk}
     budget = Budget(s.state / "usage.jsonl", s.monthly_cap, s.run_cap)
     try:
         for m in attempts(s.model, s.use_fallbacks):
@@ -298,6 +300,25 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             log.warning("skipped this time, could not be opened: %s (%s)", fp, e)
             counts["failed"] += 1
             continue
+        # A copy of content that was declined or failed, whose original is gone from disk, takes the
+        # original's place: it carries the same status and the tries already paid for, so --retry-failed
+        # can send it and an unasked run does not pay again. A second copy points to the first.
+        if old and old.get("status") == "duplicate":
+            gone = old.get("duplicate_of") or ""
+            target = entries.get(gone, {})
+            if (gone not in on_disk and target.get("status") in ("declined", "error")
+                    and target.get("sha256") == old.get("sha256")):
+                heir = tried_index.get(old.get("sha256"))
+                if heir and heir != key:
+                    old["duplicate_of"] = heir
+                else:
+                    old = {k: v for k, v in old.items() if k != "duplicate_of"}
+                    old.update(status=target["status"],
+                               note=f"took the place of {gone}, which is gone from disk: {target.get('note', '')}".rstrip(": "))
+                    if target["status"] == "error":
+                        old["attempts"] = target.get("attempts", 1)
+                    entries[key] = old
+                    tried_index[old["sha256"]] = key
         # A copy is only described through its original. If that has changed since, the copy needs its own.
         copied = entries.get((old or {}).get("duplicate_of") or "", {})
         orphan = bool(old) and old.get("status") == "duplicate" and copied.get("sha256") != old.get("sha256")

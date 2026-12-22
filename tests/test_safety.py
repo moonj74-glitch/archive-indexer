@@ -332,3 +332,44 @@ def test_copies_of_an_unusable_answer_share_its_three_tries(box):
         box.run(client)
     assert len(client.calls) == 3
     assert box.entry("b.txt")["status"] == "duplicate"
+
+
+def test_a_copy_takes_over_when_its_declined_original_is_gone(box):
+    (box.docs / "a.txt").write_text(WORDS)
+    (box.docs / "b.txt").write_text(WORDS)
+    client = FakeClient("REFUSE")
+    box.run(client)
+    assert len(client.calls) == 1
+    (box.docs / "a.txt").unlink()
+    good = FakeClient(GOOD)
+    box.run(good)  # the copy now stands for that content: still declined, not paid for again unasked
+    assert good.calls == []
+    assert box.entry("b.txt")["status"] == "declined"
+    box.run(good, "--retry-failed")  # asking sends the copy
+    assert len(good.calls) == 1
+    assert box.entry("b.txt")["status"] == "indexed"
+
+
+def test_two_copies_of_a_gone_original_are_sent_once(box):
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (box.docs / name).write_text(WORDS)
+    box.run(FakeClient("REFUSE"))
+    (box.docs / "a.txt").unlink()
+    good = FakeClient(GOOD)
+    box.run(good, "--retry-failed")
+    assert len(good.calls) == 1
+    statuses = sorted(box.entry(n)["status"] for n in ("b.txt", "c.txt"))
+    assert statuses == ["duplicate", "indexed"]
+
+
+def test_a_copy_of_an_unusable_answer_keeps_the_tries_already_spent(box):
+    (box.docs / "a.txt").write_text(WORDS)
+    (box.docs / "b.txt").write_text(WORDS)
+    client = FakeClient("not json")
+    for _ in range(3):
+        box.run(client)
+    assert len(client.calls) == 3
+    (box.docs / "a.txt").unlink()
+    for _ in range(3):
+        box.run(client)
+    assert len(client.calls) == 3  # the copy inherits the three tries; no fresh round of payments
