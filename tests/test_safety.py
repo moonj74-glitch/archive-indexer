@@ -410,27 +410,25 @@ def test_when_an_unusable_original_comes_back_the_three_tries_stay_shared(box):
 
 
 def _catalog_locked_once(monkeypatch):
-    from archive_indexer import indexer
-    real = indexer.atomic_write_json
-    state = {"locked": True}
+    """catalog.json stays locked longer than the few seconds the program waits (a long sync)."""
+    real = util.os.replace
 
-    def locked(path, data):
-        if path.name == "catalog.json" and state["locked"]:
-            state["locked"] = False
+    def replace(a, b):
+        if str(b).endswith("catalog.json"):
             raise PermissionError(13, "catalog.json is in use by another program")
-        return real(path, data)
-    monkeypatch.setattr(indexer, "atomic_write_json", locked)
+        real(a, b)
+    monkeypatch.setattr(util.os, "replace", replace)
 
 
 @pytest.mark.parametrize("answer", [GOOD, "REFUSE"], ids=["described", "declined"])
 def test_a_paid_answer_is_not_paid_again_when_the_catalog_could_not_be_saved(box, monkeypatch, answer):
     (box.docs / "a.txt").write_text(WORDS)
-    _catalog_locked_once(monkeypatch)
-    first = FakeClient(answer)
-    assert box.run(first) == 1, 'the run stops when the catalog cannot be saved'
+    with monkeypatch.context() as m:
+        _catalog_locked_once(m)
+        first = FakeClient(answer)
+        assert box.run(first) == 1, 'the run stops when the catalog cannot be saved'
     assert len(first.calls) == 1 and len(box.spent()) == 1
     assert list((box.out / "_state" / "answers").glob("*.json")), "the paid answer is kept"
-    monkeypatch.undo()
     again = FakeClient(GOOD)
     box.run(again)
     assert again.calls == [], "the kept answer is filed, not paid for again"
@@ -446,9 +444,9 @@ def test_a_paid_answer_is_not_paid_again_when_the_catalog_could_not_be_saved(box
 
 def test_a_dry_run_only_mentions_a_kept_answer(box, monkeypatch):
     (box.docs / "a.txt").write_text(WORDS)
-    _catalog_locked_once(monkeypatch)
-    assert box.run(FakeClient(GOOD)) == 1, 'the run stops when the catalog cannot be saved'
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        _catalog_locked_once(m)
+        assert box.run(FakeClient(GOOD)) == 1, 'the run stops when the catalog cannot be saved'
     dry = FakeClient(GOOD)
     box.run(dry, "--dry-run")
     assert dry.calls == []
@@ -457,9 +455,9 @@ def test_a_dry_run_only_mentions_a_kept_answer(box, monkeypatch):
 
 def test_a_kept_answer_is_not_used_for_changed_content(box, monkeypatch):
     (box.docs / "a.txt").write_text(WORDS)
-    _catalog_locked_once(monkeypatch)
-    assert box.run(FakeClient(GOOD)) == 1, 'the run stops when the catalog cannot be saved'
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        _catalog_locked_once(m)
+        assert box.run(FakeClient(GOOD)) == 1, 'the run stops when the catalog cannot be saved'
     (box.docs / "a.txt").write_text(WORDS + "A new paragraph was added later. " * 3)
     again = FakeClient(GOOD)
     box.run(again)
