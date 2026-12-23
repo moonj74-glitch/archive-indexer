@@ -92,7 +92,7 @@ If a request is declined by Claude's safety checks, the API retries it once on C
 ## Files it writes
 
 In `output_folder`: `catalog.json`, `catalog.csv`, `CATALOG.md`.
-In `_state` (inside the output folder unless you set `state_folder`): `usage.jsonl`, `archive-indexer.log`, and `run.lock` (it stays there; that is normal).
+In `_state` (inside the output folder unless you set `state_folder`): `usage.jsonl`, `archive-indexer.log`, and `run.lock` (it stays there; that is normal). While a paid answer is being filed it is also kept in `answers`. If the catalog can't be saved (open in a sync program, a full disk) or the run stops, the next run files that kept answer instead of paying for the same file again, and then removes it. A kept answer belongs to one file at one path with its exact content.
 
 ## Tests
 

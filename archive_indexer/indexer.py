@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import fnmatch
+import hashlib
 import io
 import json
 import logging
@@ -251,6 +252,70 @@ def render_markdown(rows: list[dict]) -> str:
     return "\n".join(out)
 
 
+def _entry_from_answer(base: dict, earlier: dict, a: dict, book_codes: list[str]) -> dict:
+    """The catalog entry for one paid answer, fresh or kept from an earlier run."""
+    stamp = {"model": a.get("model", ""), "indexed_at": a.get("indexed_at", ""),
+             "cost_usd": a.get("cost_usd"), "partial": bool(a.get("partial"))}
+    d = a.get("data")
+    if d is None:
+        status = "declined" if a.get("stop_reason") == "refusal" else "error"
+        entry = {**base, **earlier, **stamp, "status": status, "note": a.get("note", "")}
+        if status == "error":
+            entry["attempts"] = a.get("attempts", 1)
+        return entry
+    code = d.get("book_code", "")
+    return {**base, **stamp, "status": "indexed",
+            "title": d.get("title", "").strip(),
+            "kind": d.get("kind", ""),
+            "book_code": code if code in book_codes else "",
+            "summary": d.get("summary", "").strip(),
+            "topics": [t.strip() for t in d.get("topics", []) if t.strip()][:8],
+            "year": d.get("year", ""), "version_hint": d.get("version_hint", "")}
+
+
+# A paid answer is kept in the state folder before its cost is logged and before the catalog is
+# saved. If the catalog cannot be saved (open in a sync program, a full disk) or the run stops,
+# the next run files the kept answer instead of paying for the same file again. A kept answer
+# belongs to one path with its exact content; it is removed once the catalog has it.
+def _answer_path(s: Settings, key: str, digest: str) -> Path:
+    tag = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+    return s.state / "answers" / f"{digest}-{tag}.json"
+
+
+def _keep_answer(s: Settings, key: str, digest: str, kept: dict) -> Path | None:
+    path = _answer_path(s, key, digest)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(path, {"path": key, "sha256": digest, **kept})
+        return path
+    except OSError as e:
+        log.error("could not keep the paid answer for %s: %s", key, e)
+        return None
+
+
+def _kept_answer(s: Settings, key: str, digest: str) -> dict | None:
+    path = _answer_path(s, key, digest)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        log.error("could not read the kept answer %s: %s", path, e)
+        return None
+    if data.get("path") != key or data.get("sha256") != digest:
+        return None
+    return data
+
+
+def _drop_answer(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as e:
+        log.warning("could not remove the filed answer %s: %s", path, e)
+
+
 def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         retry_failed: bool = False) -> dict:
     """Index new and changed files. Returns counts for the run."""
@@ -260,7 +325,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
     files = find_files(s, unread)
     counts = {"seen": len(files), "indexed": 0, "unchanged": 0, "skipped": 0,
               "failed": 0, "duplicates": 0, "would_index": 0, "estimated_usd": 0.0, "spent_usd": 0.0,
-              "stopped_by_cap": ""}
+              "stopped_by_cap": "", "recovered": 0}
     # Content-hash index of already-cataloged files: identical bytes under a new name
     # are marked duplicate instead of re-sent to the API.
     digest_index = {e.get("sha256"): p for p, e in entries.items()
@@ -349,6 +414,27 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             old.update(modified=modified, size_bytes=st.st_size)
             counts["unchanged"] += 1
             continue
+        kept = _kept_answer(s, key, digest)
+        if kept is not None:
+            # Paid for by an earlier run that could not finish filing it: file it now, no new call.
+            if dry_run:
+                log.info("would file the answer already paid for: %s (no new charge)", fp)
+                continue
+            base = {"path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
+                    "filename": fp.name, "ext": fp.suffix.lower(), "size_bytes": st.st_size,
+                    "modified": modified, "sha256": digest}
+            entries[key] = _entry_from_answer(base, kept.get("earlier") or {}, kept, book_codes)
+            if entries[key]["status"] == "indexed":
+                digest_index[digest] = key
+                counts["indexed"] += 1
+            else:
+                tried_index.setdefault(digest, key)
+                counts["failed"] += 1
+            counts["recovered"] += 1
+            log.info("filed %s from the answer already paid for (no new charge)", fp)
+            save_catalog(s, entries)
+            _drop_answer(_answer_path(s, key, digest))
+            continue
         dup = digest_index.get(digest)
         if dup and dup != key and entries.get(dup, {}).get("sha256") == digest:
             entries[key] = {"path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
@@ -431,6 +517,15 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             save_catalog(s, entries)
             continue
         try:
+            known_cost = cost_of_usage(res.model, res.usage)
+        except PriceUnknown:
+            known_cost = None
+        answer = _keep_answer(s, key, digest, {
+            "model": res.model, "stop_reason": res.stop_reason, "note": res.note, "data": res.data,
+            "partial": partial, "attempts": tries + 1, "earlier": earlier,
+            "cost_usd": None if known_cost is None else round(known_cost, 5),
+            "indexed_at": datetime.now().isoformat(timespec="seconds")})
+        try:
             cost = cost_of_usage(res.model, res.usage)
             budget.record(program=PROGRAM, item=key, model=res.model, usage=res.usage,
                           cost=cost, note=res.note)
@@ -440,29 +535,19 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             counts["stopped_by_cap"] = f"a call was answered by {res.model}, which has no listed price"
         counts["spent_usd"] += cost
         done_this_run += 1
-        stamp = {"model": res.model, "indexed_at": datetime.now().isoformat(timespec="seconds"),
-                 "cost_usd": round(cost, 5), "partial": partial}
+        entries[key] = _entry_from_answer(base, earlier, {
+            "model": res.model, "stop_reason": res.stop_reason, "note": res.note, "data": res.data,
+            "partial": partial, "attempts": tries + 1, "cost_usd": round(cost, 5),
+            "indexed_at": datetime.now().isoformat(timespec="seconds")}, book_codes)
         if res.data is None:
-            status = "declined" if res.stop_reason == "refusal" else "error"
-            entries[key] = {**base, **earlier, **stamp, "status": status, "note": res.note}
-            if status == "error":
-                entries[key]["attempts"] = tries + 1
             counts["failed"] += 1
             tried_index.setdefault(digest, key)  # later identical copies in this run point here
         else:
-            d = res.data
-            code = d.get("book_code", "")
-            entries[key] = {**base, **stamp, "status": "indexed",
-                            "title": d.get("title", "").strip(),
-                            "kind": d.get("kind", ""),
-                            "book_code": code if code in book_codes else "",
-                            "summary": d.get("summary", "").strip(),
-                            "topics": [t.strip() for t in d.get("topics", []) if t.strip()][:8],
-                            "year": d.get("year", ""), "version_hint": d.get("version_hint", "")}
             counts["indexed"] += 1
             digest_index[digest] = key  # later same-content files in this run become duplicates
             log.info("indexed %s ($%.4f)", fp, cost)
         save_catalog(s, entries)  # after every file, so a stop loses nothing
+        _drop_answer(answer)  # the catalog has it now
         if counts["stopped_by_cap"]:
             break
 
