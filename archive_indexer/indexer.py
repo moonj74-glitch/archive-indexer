@@ -252,6 +252,11 @@ def render_markdown(rows: list[dict]) -> str:
     return "\n".join(out)
 
 
+def _text(value) -> str:
+    """The answer's own text; anything else (null, a number, a list) counts as empty."""
+    return value.strip() if isinstance(value, str) else ""
+
+
 def _entry_from_answer(base: dict, earlier: dict, a: dict, book_codes: list[str]) -> dict:
     """The catalog entry for one paid answer, fresh or kept from an earlier run."""
     stamp = {"model": a.get("model", ""), "indexed_at": a.get("indexed_at", ""),
@@ -263,14 +268,15 @@ def _entry_from_answer(base: dict, earlier: dict, a: dict, book_codes: list[str]
         if status == "error":
             entry["attempts"] = a.get("attempts", 1)
         return entry
-    code = d.get("book_code", "")
+    topics = d.get("topics")
+    code = _text(d.get("book_code"))
     return {**base, **stamp, "status": "indexed",
-            "title": d.get("title", "").strip(),
-            "kind": d.get("kind", ""),
+            "title": _text(d.get("title")),
+            "kind": _text(d.get("kind")),
             "book_code": code if code in book_codes else "",
-            "summary": d.get("summary", "").strip(),
-            "topics": [t.strip() for t in d.get("topics", []) if t.strip()][:8],
-            "year": d.get("year", ""), "version_hint": d.get("version_hint", "")}
+            "summary": _text(d.get("summary")),
+            "topics": [_text(t) for t in topics if _text(t)][:8] if isinstance(topics, list) else [],
+            "year": _text(d.get("year")), "version_hint": _text(d.get("version_hint"))}
 
 
 # A paid answer is kept in the state folder before its cost is logged and before the catalog is

@@ -34,6 +34,9 @@ PRICES = {
     "claude-fable-5-2": (8.00, 40.00, 0.20),
     "claude-fable-5-1": (10.00, 50.00, 1.00),
 }
+# A prompt over this many tokens is billed at every price above times this factor.
+# (platform.claude.com, "Pricing", read 2026-12-24)
+LONG_PROMPT = {"claude-haiku-5-5": (100_000, 5)}
 # Which model may answer when the requested one declines. Named here, not left to the API's "default",
 # because the most a call can cost is only known when every model that might run is known and priced.
 FALLBACK_FOR = {
@@ -62,6 +65,11 @@ def price_for(model: str) -> tuple[float, float, float]:
     return PRICES[_plain(model)]
 
 
+def _long_prompt_factor(model: str, prompt_tokens: int) -> int:
+    limit, factor = LONG_PROMPT.get(_plain(model), (float("inf"), 1))
+    return factor if prompt_tokens > limit else 1
+
+
 def attempts(model: str, use_fallbacks: bool = True) -> list[str]:
     """Every model that may run for one call, in order."""
     second = FALLBACK_FOR.get(_plain(model)) if use_fallbacks else None
@@ -73,12 +81,13 @@ def cost_of_usage(model: str, usage) -> float:
     answered; usage.iterations also has a declined first try, which is billed too."""
     total = 0.0
     for part in getattr(usage, "iterations", None) or [usage]:
-        p_in, p_out, p_read = price_for(getattr(part, "model", None) or model)
+        name = getattr(part, "model", None) or model
+        p_in, p_out, p_read = price_for(name)
         inp = getattr(part, "input_tokens", 0) or 0
         out = getattr(part, "output_tokens", 0) or 0
         cw = getattr(part, "cache_creation_input_tokens", 0) or 0
         cr = getattr(part, "cache_read_input_tokens", 0) or 0
-        total += inp * p_in + out * p_out + cw * p_in * 1.25 + cr * p_read
+        total += (inp * p_in + out * p_out + cw * p_in * 1.25 + cr * p_read) * _long_prompt_factor(name, inp + cw + cr)
     return total / 1_000_000
 
 
@@ -89,7 +98,7 @@ def estimate_cost(model: str, text: str, output_tokens: int = MAX_TOKENS, use_fa
     total = 0.0
     for m in attempts(model, use_fallbacks):
         p_in, p_out, _ = price_for(m)
-        total += in_tokens * p_in * 1.25 + output_tokens * p_out
+        total += (in_tokens * p_in * 1.25 + output_tokens * p_out) * _long_prompt_factor(m, in_tokens)
     return total / 1_000_000
 
 

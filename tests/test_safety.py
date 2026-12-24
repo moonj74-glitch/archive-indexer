@@ -463,3 +463,21 @@ def test_a_kept_answer_is_not_used_for_changed_content(box, monkeypatch):
     box.run(again)
     assert len(again.calls) == 1, "different content is described on its own"
     assert len(box.spent()) == 2
+
+
+def test_long_prompts_to_haiku_are_priced_five_times_higher():
+    use = lambda n: {"input_tokens": n, "output_tokens": 1_000_000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}  # noqa: E731
+    cost = lambda m, n: budget.cost_of_usage(m, NS(**use(n)))  # noqa: E731
+    assert cost("claude-haiku-5-5", 100_000) == pytest.approx(0.01 + 0.50)
+    assert cost("claude-haiku-5-5-20261001", 200_000) == pytest.approx(0.10 + 2.50)
+    assert cost("claude-opus-5-5", 200_000) == pytest.approx(0.80 + 20.0)
+    assert budget.estimate_cost("claude-haiku-5-5", "x" * 200_000) > 5 * 200_000 * 0.125 / 1_000_000
+
+
+@pytest.mark.parametrize("odd", [{"title": None}, {"topics": [None, 7, " a "]}, {"topics": "a, b"}, {"topics": None}, {"summary": 5, "book_code": ["HIM"]}])
+def test_an_odd_answer_does_not_stop_the_run(box, odd):
+    (box.docs / "a.txt").write_text(WORDS)
+    (box.docs / "b.txt").write_text(WORDS + "Another file. ")
+    assert box.run(FakeClient({**GOOD, **odd})) == 0
+    assert box.entry("a.txt")["status"] == "indexed" and box.entry("b.txt")["status"] == "indexed"
+    assert len(box.spent()) == 2
