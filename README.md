@@ -23,10 +23,10 @@ A file with exactly the same contents as another is listed as a `duplicate` of i
 
 ## Set up (once)
 
-You need Python 3.11 or newer.
+You need Python 3.11 or newer. Type these in Command Prompt; `%USERPROFILE%` is your own user folder.
 
 ```
-cd C:\Tools
+cd %USERPROFILE%\api-programs
 git clone https://github.com/moonj74-glitch/archive-indexer.git
 cd archive-indexer
 py -m pip install .
@@ -64,7 +64,7 @@ Start with `--dry-run` on a new folder to see the estimated cost.
 `pythonw.exe` runs Python with no window. This creates a task that runs every night at 2 AM:
 
 ```
-schtasks /Create /TN "Archive Indexer" /SC DAILY /ST 02:00 /TR "\"%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe\" -m archive_indexer --config \"C:\Tools\archive-indexer\config.toml\""
+schtasks /Create /TN "Archive Indexer" /SC DAILY /ST 02:00 /TR "\"%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe\" -m archive_indexer --config \"%USERPROFILE%\api-programs\archive-indexer\config.toml\""
 ```
 
 Change the `pythonw.exe` path to match your Python (`where pythonw` shows it). The PC has to be on at that time. In Task Scheduler you can also tick "Run task as soon as possible after a scheduled start is missed".
