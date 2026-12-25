@@ -11,6 +11,35 @@ class Unsupported(Exception):
     pass
 
 
+def as_it_reads(document) -> None:
+    """Changes the opened document, in memory only, to what it says with its tracked changes accepted.
+
+    python-docx passes over text that a tracked insertion, a content control, a smart tag or a simple field holds, and
+    over text boxes, without a word: "The harbor was not safe" with "not" just inserted came out as "The harbor was safe"."""
+    from docx.oxml.ns import qn
+
+    body = document.element.body
+    # Word's second copy of a text box, for old versions. (python-docx does not know this prefix.)
+    fallback = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+    for gone in list(body.iter(qn("w:del"), qn("w:moveFrom"), fallback)):
+        if gone.getparent() is not None:
+            gone.getparent().remove(gone)
+    settings = {qn(f"w:{name}") for name in ("sdtPr", "sdtEndPr", "smartTagPr", "customXmlPr")}
+    for holder in list(body.iter(*(qn(f"w:{name}") for name in ("ins", "moveTo", "sdt", "sdtContent", "smartTag",
+                                                                "customXml", "fldSimple")))):
+        parent = holder.getparent()
+        at = parent.index(holder)
+        parent.remove(holder)
+        for child in reversed([c for c in holder if c.tag not in settings]):
+            parent.insert(at, child)
+    for box in list(body.iter(qn("w:txbxContent"))):     # its paragraphs follow the one it is anchored in
+        anchor = box.getparent()
+        while anchor is not None and anchor.tag != qn("w:p"):
+            anchor = anchor.getparent()
+        for child in reversed(list(box)) if anchor is not None else ():
+            anchor.addnext(child)
+
+
 def extract_text(path: Path) -> str:
     ext = path.suffix.lower()
     if ext in TEXT_EXTS:
@@ -27,6 +56,7 @@ def extract_text(path: Path) -> str:
         import docx  # python-docx
 
         d = docx.Document(str(path))
+        as_it_reads(d)
         parts = [p.text for p in d.paragraphs]
         for table in d.tables:
             for row in table.rows:
