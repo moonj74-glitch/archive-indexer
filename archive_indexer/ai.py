@@ -22,26 +22,29 @@ class AIResult:
 KEY_ENV = "BACKGROUND_ANTHROPIC_API_KEY"
 
 
-def make_client(key_env: str = KEY_ENV):
-    """Real client. The key is read from BACKGROUND_ANTHROPIC_API_KEY first, so
-    it can be kept apart from ANTHROPIC_API_KEY (which Claude Code would also
-    pick up). If that is unset, the SDK's usual lookup applies:
-    ANTHROPIC_API_KEY, then an `ant auth login` profile."""
+class MissingKeyError(Exception):
+    pass
+
+
+def make_client():
+    """Real client. The key comes only from BACKGROUND_ANTHROPIC_API_KEY. When that is not set nothing is sent:
+    the SDK is never left to find another key (ANTHROPIC_API_KEY, or a sign-in on this PC)."""
     import os
 
     import anthropic
 
-    key = os.environ.get(key_env, "").strip()
-    if key:
-        # No retries inside the library: each try could cost money, so a failed file waits for the next run.
-        return anthropic.Anthropic(api_key=key, max_retries=0, timeout=900.0)
-    return anthropic.Anthropic(max_retries=0, timeout=900.0)
+    key = os.environ.get(KEY_ENV, "").strip()
+    if not key:
+        raise MissingKeyError(f'{KEY_ENV} is not set. Run:  setx {KEY_ENV} "your-key"  in your own terminal, '
+                              "then open a new one.")
+    # No retries inside the library: each try could cost money, so a failed file waits for the next run.
+    return anthropic.Anthropic(api_key=key, max_retries=0, timeout=900.0)
 
 
 def is_fatal(e: Exception) -> bool:
     """Errors that would hit every file the same way: stop the run instead."""
     name = type(e).__name__
-    return name in ("AuthenticationError", "PermissionDeniedError") or \
+    return name in ("MissingKeyError", "AuthenticationError", "PermissionDeniedError") or \
         "resolve authentication" in str(e) or "credit balance" in str(e).lower()
 
 

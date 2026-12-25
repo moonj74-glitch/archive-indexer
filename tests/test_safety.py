@@ -149,6 +149,25 @@ def test_the_real_client_does_not_retry_by_itself(monkeypatch):
     assert ai.make_client().max_retries == 0
 
 
+def test_no_other_key_is_ever_used(tmp_path, monkeypatch, capsys):
+    """Without BACKGROUND_ANTHROPIC_API_KEY the run stops and says so; the SDK is not left to find another key."""
+    anthropic = pytest.importorskip("anthropic")
+    from archive_indexer import cli
+    made = []
+    monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: made.append(kw) or object())
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "another-key")
+    monkeypatch.delenv(ai.KEY_ENV, raising=False)
+    cfg = tmp_path / "config.toml"
+    (tmp_path / "in").mkdir()
+    (tmp_path / "books.toml").write_text("")
+    cfg.write_text('roots = ["in"]\ninbox = "in"\noutput_folder = "out"\nreview_folder = "out"\n')
+    assert cli.main(["--config", str(cfg)]) == 3
+    assert made == []
+    monkeypatch.setenv(ai.KEY_ENV, "the-approved-key")
+    ai.make_client()
+    assert [kw["api_key"] for kw in made] == ["the-approved-key"]
+
+
 # ---- keeping what the catalog knows
 
 def test_a_failed_update_keeps_the_earlier_description_and_says_so(box):
