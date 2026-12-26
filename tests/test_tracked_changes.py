@@ -48,3 +48,17 @@ def test_a_text_box_is_read_once_after_its_paragraph(tmp_path):
         f'<mc:Fallback>{box}</mc:Fallback></mc:AlternateContent></w:r>', run("After the box.")))
     found = [line for line in text.splitlines() if line.strip()]
     assert found[-4:] == ["Before the box.", "Boxed one.", "Boxed two.", "After the box."]
+
+
+def test_text_boxes_in_one_paragraph_are_read_in_order(tmp_path):
+    import docx
+    from docx.oxml import parse_xml
+    ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml"'
+    d = docx.Document()
+    p = d.add_paragraph("Title")._p
+    for words in "Verse one", "Verse two":
+        p.append(parse_xml(f"<w:r {ns}><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t>{words}</w:t></w:r></w:p>"
+                           "</w:txbxContent></v:textbox></v:shape></w:pict></w:r>"))
+    d.save(tmp_path / "s.docx")
+    text = extract_text(tmp_path / "s.docx")
+    assert text.index("Title") < text.index("Verse one") < text.index("Verse two")

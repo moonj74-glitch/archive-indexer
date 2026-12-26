@@ -32,7 +32,7 @@ def as_it_reads(document) -> None:
         parent.remove(holder)
         for child in reversed([c for c in holder if c.tag not in settings]):
             parent.insert(at, child)
-    for box in list(body.iter(qn("w:txbxContent"))):     # its paragraphs follow the one it is anchored in
+    for box in reversed(list(body.iter(qn("w:txbxContent")))):  # its paragraphs follow the one it is anchored in
         anchor = box.getparent()
         while anchor is not None and anchor.tag != qn("w:p"):
             anchor = anchor.getparent()
