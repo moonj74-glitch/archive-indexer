@@ -91,6 +91,17 @@ def test_copies_take_over_when_the_described_file_goes(desk):
     assert len(client.calls) == 1
 
 
+def test_a_copy_edited_since_does_not_carry_the_old_description_on(desk):
+    old, b = write(desk, "a.txt"), write(desk, "b.txt")
+    write(desk, "c.txt")
+    client = FakeClient(GOOD)
+    run(desk, BOOKS, client=client)
+    old.unlink()
+    b.write_text("A different paper now, about rivers and bridges in the north.", "utf-8")
+    run(desk, BOOKS, client=client)
+    assert catalog(desk)["c.txt"]["status"] == "indexed" and len(client.calls) == 2  # a.txt, then the edited b.txt
+
+
 def test_one_file_too_big_for_the_run_limit_does_not_block_the_rest(desk):
     write(desk, "a_big.txt", "word " * 80_000)
     write(desk, "b_small.txt")
@@ -99,20 +110,20 @@ def test_one_file_too_big_for_the_run_limit_does_not_block_the_rest(desk):
     assert got["over_run_cap"] == 1 and got["stopped_by_cap"] == "" and list(catalog(desk)) == ["b_small.txt"]
 
 
-@pytest.mark.parametrize("pages, paid", [("bb", 0), ("bg", 1)])
+@pytest.mark.parametrize("pages, paid", [("bb", 0), ("bb3", 0), ("bg", 1)])
 def test_a_pdf_with_no_readable_page_is_not_paid_for(desk, monkeypatch, pages, paid):
     import pypdf
 
     class Page:
-        def __init__(self, good):
-            self.good = good
+        def __init__(self, kind):
+            self.kind = kind
 
         def extract_text(self):
-            if not self.good:
+            if self.kind == "b":
                 raise ValueError("damaged")
-            return "One page of a paper on logic that can still be read."
+            return "3" if self.kind == "3" else "One page of a paper on logic that can still be read."
 
-    monkeypatch.setattr(pypdf, "PdfReader", lambda *_: type("R", (), {"pages": [Page(c == "g") for c in pages]})())
+    monkeypatch.setattr(pypdf, "PdfReader", lambda *_: type("R", (), {"pages": [Page(c) for c in pages]})())
     write(desk, "a.pdf", "not a real pdf")
     client = FakeClient(GOOD)
     run(desk, BOOKS, client=client)

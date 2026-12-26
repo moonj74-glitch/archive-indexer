@@ -67,16 +67,16 @@ def extract_text(path: Path) -> str:
 
         reader = PdfReader(str(path))
         pages = []
-        read = damaged = 0
+        read = damaged = 0  # letters read, pages lost
         for i, page in enumerate(reader.pages, 1):
             try:
                 pages.append(page.extract_text() or "")
-                read += bool(pages[-1].strip())
+                read += len(pages[-1].strip())
             except Exception:  # damaged page: keep going
                 pages.append(f"[page {i} could not be read]")
                 damaged += 1
-        if damaged and not read:  # nothing but notes about damaged pages, not worth paying to describe
-            raise ValueError("no page of this PDF could be read")
+        if damaged and read < 40:  # little but notes about damaged pages, not worth paying to describe
+            raise ValueError("almost nothing in this PDF could be read")
         return "\n".join(pages)
     raise Unsupported(f"no text reader for {ext} files")
 

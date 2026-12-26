@@ -394,7 +394,8 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         if old and old.get("status") == "duplicate":
             gone = old.get("duplicate_of") or ""
             target = entries.get(gone, {})
-            if gone not in on_disk and target.get("status") == "indexed" and target.get("sha256") == old.get("sha256"):
+            if (gone not in on_disk and target.get("status") == "indexed" and target.get("sha256") == old.get("sha256")
+                    and (old.get("size_bytes"), old.get("modified")) == (st.st_size, modified)):  # an edited copy is no heir
                 heir = digest_index.get(old["sha256"])
                 if heir in on_disk:
                     old["duplicate_of"] = heir
