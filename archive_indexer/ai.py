@@ -56,6 +56,12 @@ def cost_nothing(e: Exception) -> bool:
     return is_fatal(e) or type(getattr(e, "__cause__", None)).__name__ in ("ConnectError", "ConnectTimeout")
 
 
+def worth_waiting(e: Exception) -> bool:
+    """No connection, too many requests or overloaded: nothing is wrong with the file, so this isn't one of its tries."""
+    status = getattr(e, "status_code", None)
+    return status in (429, 503, 529) or (not isinstance(status, int) and cost_nothing(e))
+
+
 def call_json(
     client,
     *,

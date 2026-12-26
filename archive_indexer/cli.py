@@ -32,8 +32,8 @@ def main(argv: list[str] | None = None, client=None) -> int:
     cfg_path = Path(args.config).resolve()
     try:
         s = Settings(load_toml(cfg_path), cfg_path.parent)
-    except RuntimeError as e:
-        print(e, file=sys.stderr or sys.stdout)
+    except (RuntimeError, OSError, ValueError) as e:
+        print(f"{cfg_path}: {e}" if not isinstance(e, RuntimeError) else e, file=sys.stderr or sys.stdout)
         return 2
     log = setup_logging(s.state / "archive-indexer.log", args.verbose)
 
@@ -72,7 +72,11 @@ def main(argv: list[str] | None = None, client=None) -> int:
                   f"missing on disk (unmarked): {len(result['missing_on_disk_unmarked'])}")
         return 0 if result["ok"] else 1
 
-    books = load_books(s.books_file)
+    try:
+        books = load_books(s.books_file)
+    except (OSError, ValueError) as e:
+        log.error("the list of books could not be read, so nothing was indexed: %s: %s", s.books_file, e)
+        return 2
     try:
         if client is None and not args.dry_run:
             from .ai import make_client

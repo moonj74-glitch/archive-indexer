@@ -17,7 +17,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-from .ai import call_json, cost_nothing, is_fatal
+from .ai import call_json, cost_nothing, is_fatal, worth_waiting
 from .budget import Budget, CapReached, PriceUnknown, attempts, cost_of_usage, estimate_cost, price_for
 from .extract import Unsupported, extract_text, fit_text
 from .util import atomic_write_json, atomic_write_text, csv_safe, sha256_file
@@ -207,7 +207,8 @@ def save_catalog(s: Settings, entries: dict[str, dict]) -> None:
     for r in rows:
         row = {**r, "topics": "; ".join(r.get("topics", []))}
         w.writerow({k: csv_safe(v) for k, v in row.items()})
-    for name, text in (("catalog.csv", buf.getvalue()), ("CATALOG.md", render_markdown(rows))):
+    for name, text in (("catalog.csv", "\ufeff" + buf.getvalue()),  # the mark tells Excel it is UTF-8
+                       ("CATALOG.md", render_markdown(rows))):
         try:
             atomic_write_text(s.output / name, text)
         except PermissionError:  # open in Excel or Word; catalog.json has everything, and the next save tries again
@@ -279,6 +280,16 @@ def _entry_from_answer(base: dict, earlier: dict, a: dict, book_codes: list[str]
             "year": _text(d.get("year")), "version_hint": _text(d.get("version_hint"))}
 
 
+def _in_place_of(described: dict, here: dict) -> dict:
+    """The entry for a file whose identical original is gone from disk: the original's description, this file's place."""
+    entry = {**described, **here, "status": "indexed"}
+    for field in ("missing_since", "duplicate_of"):
+        entry.pop(field, None)
+    if here.get("status") == "duplicate":
+        entry.pop("note", None)
+    return entry
+
+
 # A paid answer is kept in the state folder before its cost is logged and before the catalog is
 # saved. If the catalog cannot be saved (open in a sync program, a full disk) or the run stops,
 # the next run files the kept answer instead of paying for the same file again. A kept answer
@@ -334,13 +345,13 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
               "stopped_by_cap": "", "recovered": 0}
     # Content-hash index of already-cataloged files: identical bytes under a new name
     # are marked duplicate instead of re-sent to the API.
-    digest_index = {e.get("sha256"): p for p, e in entries.items()
-                    if e.get("status") == "indexed" and e.get("sha256")}
+    on_disk = {str(fp) for _, fp in files}
+    digest_index = {e.get("sha256"): p for p, e in sorted(entries.items(), key=lambda pe: pe[0] in on_disk)
+                    if e.get("status") == "indexed" and e.get("sha256")}  # files still on disk last, so they win
     # Content that was already sent and could not be described (declined, or an answer that
     # could not be used). An identical copy under another name points to it and is not sent again;
     # --retry-failed retries the original, and the copy follows whatever the original becomes.
     # Only files still on disk can stand for their content: a copy never points to a gone file.
-    on_disk = {str(fp) for _, fp in files}
     tried_index = {e.get("sha256"): p for p, e in entries.items()
                    if e.get("status") in ("declined", "error") and e.get("sha256") and p in on_disk}
     budget = Budget(s.state / "usage.jsonl", s.monthly_cap, s.run_cap)
@@ -362,6 +373,12 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
 
     for root, fp in files:
         key = str(fp)
+        try:
+            key.encode("utf-8")
+        except UnicodeEncodeError:  # half an emoji, left by a program that cut a long name: it can't be written down
+            log.warning("skipped, its name holds a broken character; rename it to have it indexed: %a", key)
+            counts["failed"] += 1
+            continue
         live_paths.add(key)
         old = entries.get(key)
         try:
@@ -377,6 +394,14 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         if old and old.get("status") == "duplicate":
             gone = old.get("duplicate_of") or ""
             target = entries.get(gone, {})
+            if gone not in on_disk and target.get("status") == "indexed" and target.get("sha256") == old.get("sha256"):
+                heir = digest_index.get(old["sha256"])
+                if heir in on_disk:
+                    old["duplicate_of"] = heir
+                else:  # the described file is gone, so this one carries its description from here on
+                    old = _in_place_of(target, old)
+                    entries[key] = old
+                    digest_index[old["sha256"]] = key
             if (gone not in on_disk and target.get("status") in ("declined", "error")
                     and target.get("sha256") == old.get("sha256")):
                 heir = tried_index.get(old.get("sha256"))
@@ -442,6 +467,15 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             _drop_answer(_answer_path(s, key, digest))
             continue
         dup = digest_index.get(digest)
+        if dup and dup != key and dup not in on_disk and entries.get(dup, {}).get("sha256") == digest:
+            # Moved or renamed since it was described.
+            entries[key] = _in_place_of(entries[dup], {
+                "path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
+                "filename": fp.name, "ext": fp.suffix.lower(), "size_bytes": st.st_size,
+                "modified": modified, "sha256": digest})
+            digest_index[digest] = key
+            counts["unchanged"] += 1
+            continue
         if dup and dup != key and entries.get(dup, {}).get("sha256") == digest:
             entries[key] = {"path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
                             "filename": fp.name, "ext": fp.suffix.lower(), "size_bytes": st.st_size,
@@ -498,6 +532,11 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         if s.max_files and done_this_run >= s.max_files:
             counts["stopped_by_cap"] = f"max_files_per_run ({s.max_files}) reached"
             break
+        if est > s.run_cap:  # it could never fit, and must not hold up every file after it
+            counts["over_run_cap"] = counts.get("over_run_cap", 0) + 1
+            log.warning("skipped: it could cost $%.2f, more than per_run_cap_usd ($%.2f): %s", est, s.run_cap, fp)
+            counts["skipped"] += 1
+            continue
         try:
             budget.begin(est, program=PROGRAM, item=key, model=s.model)
         except CapReached as e:
@@ -515,7 +554,8 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                 counts["spent_usd"] += budget.assume_spent(type(e).__name__)
             if is_fatal(e):
                 raise
-            entries[key] = {**base, **earlier, "status": "error", "attempts": tries + 1,
+            entries[key] = {**base, **earlier, "status": "error",
+                            "attempts": tries if worth_waiting(e) else tries + 1,
                             "note": f"API call failed: {type(e).__name__}: {e}"}
             tried_index.setdefault(digest, key)
             counts["failed"] += 1

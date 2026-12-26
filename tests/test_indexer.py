@@ -118,14 +118,14 @@ def test_dry_run_calls_nothing(tmp_path, capsys):
 
 
 def test_per_run_cap_stops_and_resumes(tmp_path, capsys):
-    _, cfg = setup(tmp_path, per_run=0.05)
+    _, cfg = setup(tmp_path, per_run=0.78)
     client = FakeClient(GOOD)
     main(["--config", str(cfg)], client=client)
     out = json.loads(capsys.readouterr().out)
     assert out["stopped_by_cap"].startswith("per-run cap")
     assert len(client.calls) < 3
     first = len(client.calls)
-    cfg.write_text(cfg.read_text().replace("per_run_cap_usd = 0.05", "per_run_cap_usd = 20.0"))
+    cfg.write_text(cfg.read_text().replace("per_run_cap_usd = 0.78", "per_run_cap_usd = 20.0"))
     client2 = FakeClient(GOOD)
     main(["--config", str(cfg)], client=client2)
     assert first + len(client2.calls) == 3
