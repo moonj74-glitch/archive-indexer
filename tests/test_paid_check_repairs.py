@@ -102,6 +102,17 @@ def test_a_copy_edited_since_does_not_carry_the_old_description_on(desk):
     assert catalog(desk)["c.txt"]["status"] == "indexed" and len(client.calls) == 2  # a.txt, then the edited b.txt
 
 
+def test_a_copy_edited_since_does_not_take_a_declined_files_place(desk):
+    old, b = write(desk, "a.txt"), write(desk, "b.txt")
+    write(desk, "c.txt")
+    run(desk, BOOKS, client=FakeClient("REFUSE"))
+    old.unlink()
+    b.write_text("A different paper now, about rivers and bridges in the north.", "utf-8")
+    client = FakeClient(GOOD)
+    run(desk, BOOKS, client=client)
+    assert catalog(desk)["c.txt"]["status"] == "declined" and len(client.calls) == 1  # only the edited b.txt
+
+
 def test_one_file_too_big_for_the_run_limit_does_not_block_the_rest(desk):
     write(desk, "a_big.txt", "word " * 80_000)
     write(desk, "b_small.txt")

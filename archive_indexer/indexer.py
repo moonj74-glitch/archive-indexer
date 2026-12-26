@@ -404,7 +404,8 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                     entries[key] = old
                     digest_index[old["sha256"]] = key
             if (gone not in on_disk and target.get("status") in ("declined", "error")
-                    and target.get("sha256") == old.get("sha256")):
+                    and target.get("sha256") == old.get("sha256")
+                    and (old.get("size_bytes"), old.get("modified")) == (st.st_size, modified)):
                 heir = tried_index.get(old.get("sha256"))
                 if heir and heir != key:
                     old["duplicate_of"] = heir
