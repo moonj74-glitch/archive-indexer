@@ -195,7 +195,9 @@ def test_a_copy_gets_its_own_description_when_the_original_changes(box):
     assert client.calls == []
     (box.docs / "a.txt").write_text(WORDS + "now different")
     box.run(client)
-    assert box.entry("b.txt")["status"] == "indexed" and len(client.calls) == 2
+    # b.txt did not change: it takes over the description that was paid for. Only the new a.txt costs a call.
+    assert box.entry("b.txt")["status"] == "indexed" and len(client.calls) == 1
+    assert box.entry("b.txt")["summary"] and "duplicate_of" not in box.entry("b.txt")
 
 
 def test_only_folders_that_were_looked_at_can_have_missing_files(box, tmp_path):
