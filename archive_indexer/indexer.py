@@ -94,7 +94,7 @@ class Settings:
         self.state = p(cfg.get("state_folder", str(self.output / "_state")))
         self.books_file = p(cfg.get("books_file", "books.toml"))
         self.extensions = {e.lower() if e.startswith(".") else "." + e.lower()
-                           for e in cfg.get("extensions", [".docx", ".pdf", ".txt", ".md"])}
+                           for e in cfg.get("extensions", [".docx", ".doc", ".pdf", ".txt", ".md"])}
         self.exclude = list(cfg.get("exclude", ["~$*", "*.tmp", ".*"]))
         ai = cfg.get("claude", {})
         self.model = ai.get("model", "claude-opus-5-5")
@@ -134,8 +134,12 @@ def find_files(s: Settings, unread: list[Path] | None = None) -> list[tuple[Path
                                  and (d / n).resolve() != out_resolved)
             for name in sorted(filenames):
                 fp = d / name
-                if fp.suffix.lower() in s.extensions and not _excluded(Path(name), s.exclude):
+                if _excluded(Path(name), s.exclude):
+                    continue
+                if fp.suffix.lower() in s.extensions:
                     found.setdefault(fp, (root, fp))
+                elif fp.suffix.lower() == ".doc":
+                    log.warning("old Word document not cataloged; convert to .docx: %s", fp)
     return list(found.values())
 
 
@@ -144,7 +148,13 @@ def load_catalog(path: Path) -> dict[str, dict]:
         return {}
     with open(path, encoding="utf-8") as fh:
         rows = json.load(fh)
-    return {r["path"]: r for r in rows.get("files", [])}
+    files = rows.get("files") if isinstance(rows, dict) else None
+    if not isinstance(files, list) or rows.get("count") != len(files):
+        raise ValueError(f"{path}: missing files list or incorrect count; catalog left untouched")
+    entries = {r["path"]: r for r in files if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]}
+    if len(entries) != len(files):
+        raise ValueError(f"{path}: missing or duplicate paths; catalog left untouched")
+    return entries
 
 
 def check_catalog(s: Settings) -> dict:
@@ -189,6 +199,14 @@ def check_catalog(s: Settings) -> dict:
 
 def save_catalog(s: Settings, entries: dict[str, dict]) -> None:
     rows = sorted(entries.values(), key=lambda r: r["path"].lower())
+    # Even an intermediate save must not link a copy to a replaced original.
+    for i, row in enumerate(rows):
+        if row.get("status") == "duplicate":
+            target = entries.get(row["duplicate_of"], {})
+            if target.get("sha256") != row.get("sha256") or (
+                    target.get("status") == "indexed" and target.get("description_is_for_earlier_version")):
+                rows[i] = {**row, "status": "error", "note": "original changed; recheck this copy"}
+                del rows[i]["duplicate_of"]
     s.output.mkdir(parents=True, exist_ok=True)
     atomic_write_json(s.output / "catalog.json", {
         "about": "Catalog of Jason Moon's writing archive, made by Archive Indexer. "
@@ -200,7 +218,8 @@ def save_catalog(s: Settings, entries: dict[str, dict]) -> None:
         "files": rows,
     })
     cols = ["path", "book_code", "title", "kind", "year", "version_hint", "topics",
-            "summary", "status", "partial", "modified", "size_bytes", "sha256"]
+            "summary", "status", "partial", "modified", "size_bytes", "sha256",
+            "description_is_for_earlier_version", "missing_since"]
     buf = io.StringIO()
     w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     w.writeheader()
@@ -237,6 +256,8 @@ def render_markdown(rows: list[dict]) -> str:
             bits = [b for b in (r.get("kind"), r.get("year"), r.get("version_hint")) if b]
             out.append(f"- **{title}**" + (f" ({', '.join(bits)})" if bits else ""))
             out.append(f"  - Path: `{r['path']}`")
+            if r.get("missing_since"):
+                out.append(f"  - Missing since {r['missing_since']}")
             if r.get("duplicate_of"):
                 out.append(f"  - The same file as `{r['duplicate_of']}`")
             elif r.get("status") != "indexed":
@@ -283,7 +304,7 @@ def _entry_from_answer(base: dict, earlier: dict, a: dict, book_codes: list[str]
 def _in_place_of(described: dict, here: dict) -> dict:
     """The entry for a file whose identical original is gone from disk: the original's description, this file's place."""
     entry = {**described, **here, "status": "indexed"}
-    for field in ("missing_since", "duplicate_of"):
+    for field in ("missing_since", "duplicate_of", "description_is_for_earlier_version"):
         entry.pop(field, None)
     if here.get("status") == "duplicate":
         entry.pop("note", None)
@@ -315,12 +336,18 @@ def _kept_answer(s: Settings, key: str, digest: str) -> dict | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
+        # The paper may have been moved or copied before recovery. Only its
+        # answer travels with identical bytes, never a prior version's summary.
+        for candidate in path.parent.glob(f"{digest}-*.json"):
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+            owner = data.get("path")
+            if owner and data.get("sha256") == digest and candidate == _answer_path(s, owner, digest):
+                return {**data, "earlier": {}}
         return None
     except (OSError, ValueError) as e:
-        log.error("could not read the kept answer %s: %s", path, e)
-        return None
+        raise RuntimeError(f"could not read the kept answer {path}: {e}") from e
     if data.get("path") != key or data.get("sha256") != digest:
-        return None
+        raise RuntimeError(f"kept answer does not match its file: {path}")
     return data
 
 
@@ -333,6 +360,17 @@ def _drop_answer(path: Path | None) -> None:
         log.warning("could not remove the filed answer %s: %s", path, e)
 
 
+def _flag_change(fp: Path, entry: dict) -> None:
+    """Do not present an unverified description as current at a checkpoint."""
+    try:
+        st = fp.stat()
+        if (entry.get("size_bytes"), entry.get("modified_ns")) == (st.st_size, st.st_mtime_ns):
+            return
+    except OSError:
+        pass
+    entry["description_is_for_earlier_version"] = True
+
+
 def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         retry_failed: bool = False) -> dict:
     """Index new and changed files. Returns counts for the run."""
@@ -340,20 +378,34 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
     entries = load_catalog(cat_path)
     unread: list[Path] = []
     files = find_files(s, unread)
+    # File saved answers at their own paths first, before considering copies.
+    recovering = {json.loads(p.read_text(encoding="utf-8"))["path"]
+                  for p in (s.state / "answers").glob("*.json")}
+    if recovering:
+        files.sort(key=lambda pair: str(pair[1]) not in recovering)
     counts = {"seen": len(files), "indexed": 0, "unchanged": 0, "skipped": 0,
               "failed": 0, "duplicates": 0, "would_index": 0, "estimated_usd": 0.0, "spent_usd": 0.0,
               "stopped_by_cap": "", "recovered": 0}
     # Content-hash index of already-cataloged files: identical bytes under a new name
     # are marked duplicate instead of re-sent to the API.
     on_disk = {str(fp) for _, fp in files}
+    # A cap or interruption can stop the loop before it reaches a changed
+    # paper. Flag the old description before the first checkpoint, not after.
+    for _, fp in files:
+        entry = entries.get(str(fp))
+        if entry and entry.get("status") == "indexed":
+            _flag_change(fp, entry)
     digest_index = {e.get("sha256"): p for p, e in sorted(entries.items(), key=lambda pe: pe[0] in on_disk)
                     if e.get("status") == "indexed" and e.get("sha256")}  # files still on disk last, so they win
     # Content that was already sent and could not be described (declined, or an answer that
     # could not be used). An identical copy under another name points to it and is not sent again;
     # --retry-failed retries the original, and the copy follows whatever the original becomes.
     # Only files still on disk can stand for their content: a copy never points to a gone file.
-    tried_index = {e.get("sha256"): p for p, e in entries.items()
-                   if e.get("status") in ("declined", "error") and e.get("sha256") and p in on_disk}
+    tried_index = {e["sha256"]: p for p, e in entries.items()
+                   if (e.get("status") == "declined" or (e.get("status") == "error" and "attempts" in e))
+                   and e.get("sha256") and p in on_disk}
+    gone_declines = {e["sha256"]: e for p, e in entries.items()
+                     if e.get("status") == "declined" and e.get("sha256") and p not in on_disk}
     budget = Budget(s.state / "usage.jsonl", s.monthly_cap, s.run_cap)
     try:
         for m in attempts(s.model, s.use_fallbacks):
@@ -429,7 +481,11 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                     tried_index[old["sha256"]] = key
         # A copy is only described through its original. If that has changed since, the copy needs its own.
         copied = entries.get((old or {}).get("duplicate_of") or "", {})
-        orphan = bool(old) and old.get("status") == "duplicate" and copied.get("sha256") != old.get("sha256")
+        orphan = bool(old) and old.get("status") == "duplicate" and (
+            copied.get("sha256") != old.get("sha256") or
+            (copied.get("status") == "indexed" and copied.get("description_is_for_earlier_version")))
+        if same_file and old.get("status") == "indexed":
+            old.pop("description_is_for_earlier_version", None)
         if same_file and not orphan:
             # API errors (network, overload) are retried on later runs, up to
             # MAX_ATTEMPTS. Declined files wait for --retry-failed.
@@ -445,6 +501,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             continue
         if old and old.get("sha256") == digest and old.get("status") == "indexed":
             # Same content, only the timestamp moved: keep the old entry.
+            old.pop("description_is_for_earlier_version", None)
             old.update(modified=modified, modified_ns=finest, size_bytes=st.st_size)
             counts["unchanged"] += 1
             continue
@@ -476,11 +533,12 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             counts["recovered"] += 1
             log.info("filed %s from the answer already paid for (no new charge)", fp)
             save_catalog(s, entries)
-            _drop_answer(_answer_path(s, key, digest))
+            _drop_answer(_answer_path(s, kept["path"], digest))
             continue
         dup = digest_index.get(digest)
-        if dup and dup != key and dup not in on_disk and entries.get(dup, {}).get("sha256") == digest:
-            # Moved or renamed since it was described.
+        if (dup and dup != key and entries.get(dup, {}).get("sha256") == digest
+                and (dup not in on_disk or entries[dup].get("description_is_for_earlier_version"))):
+            # The original moved or changed; these bytes still match its old description.
             entries[key] = _in_place_of(entries[dup], {
                 "path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
                 "filename": fp.name, "ext": fp.suffix.lower(), "size_bytes": st.st_size,
@@ -509,6 +567,11 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         base = {"path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
                 "filename": fp.name, "ext": fp.suffix.lower(), "size_bytes": st.st_size,
                 "modified": modified, "modified_ns": finest, "sha256": digest}
+        if digest in gone_declines and not retry_failed:
+            entries[key] = {**base, "status": "declined", "note": gone_declines[digest].get("note", "")}
+            tried_index[digest] = key
+            counts["unchanged"] += 1
+            continue
         earlier = {}
         if old and old.get("summary"):  # until the new version is described, keep what was known about the old one
             earlier = {k: old[k] for k in DESCRIPTION if k in old}
@@ -516,8 +579,11 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         tries = old.get("attempts", 1) if old and old.get("status") == "error" and old.get("sha256") == digest else 0
         try:
             text = extract_text(fp)
+            # A sync client may replace the paper between hashing and extraction.
+            if sha256_file(fp) != digest:
+                raise OSError("file changed while being read; retry next run")
         except Unsupported as e:
-            entries[key] = {**base, "status": "unsupported", "note": str(e)}
+            entries[key] = {**base, **earlier, "status": "unsupported", "note": str(e)}
             counts["skipped"] += 1
             continue
         except Exception as e:  # unreadable or damaged file
@@ -525,7 +591,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             counts["failed"] += 1
             continue
         if len(text.strip()) < 40:
-            entries[key] = {**base, "status": "no_text",
+            entries[key] = {**base, **earlier, "status": "no_text",
                             "note": "no readable text (a scanned PDF or an empty file)"}
             counts["skipped"] += 1
             continue
@@ -602,6 +668,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             tried_index.setdefault(digest, key)  # later identical copies in this run point here
         else:
             counts["indexed"] += 1
+            _flag_change(fp, entries[key])
             digest_index[digest] = key  # later same-content files in this run become duplicates
             log.info("indexed %s ($%.4f)", fp, cost)
         save_catalog(s, entries)  # after every file, so a stop loses nothing

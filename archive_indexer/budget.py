@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import re
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -114,6 +115,7 @@ class Budget:
     run_spent: float = 0.0
     _month_spent: float | None = field(default=None, repr=False)
     unreadable: int = 0
+    _call_id: str | None = field(default=None, init=False, repr=False)
 
     @staticmethod
     def _month_key(dt: datetime | None = None) -> str:
@@ -169,11 +171,14 @@ class Budget:
     def begin(self, estimate: float, *, program: str, item: str, model: str) -> None:
         """Check the caps and note the most this call could cost."""
         self.check(estimate)
-        atomic_write_json(self.pending_path, {"program": program, "item": item, "model": model, "usd": estimate})
+        self._call_id = uuid.uuid4().hex
+        atomic_write_json(self.pending_path, {"program": program, "item": item, "model": model,
+                                             "usd": estimate, "call_id": self._call_id})
 
     def cancel(self) -> None:
         """The call was turned away before any work, so it cost nothing."""
         self.pending_path.unlink(missing_ok=True)
+        self._call_id = None
 
     def assume_spent(self, why: str) -> float:
         """The call's cost never came back: count the most it could be."""
@@ -181,6 +186,11 @@ class Budget:
             p = json.loads(self.pending_path.read_text(encoding="utf-8"))
             program, item, model, usd = p["program"], p["item"], p["model"], float(p["usd"])
         except FileNotFoundError:
+            return 0.0
+        # A stop after fsync but before cancel leaves both records on disk.
+        self._call_id = p.get("call_id")
+        if self._call_id and any(r.get("call_id") == self._call_id for r in self.records()):
+            self.cancel()
             return 0.0
         self.record(program=program, item=item, model=model, usage=None, cost=usd,
                     note=f"cost unknown ({why}); the most it could be is counted")
@@ -202,6 +212,8 @@ class Budget:
             "note": note,
         }
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        if self._call_id:
+            row["call_id"] = self._call_id
         with open(self.log_path, "a+b") as fh:
             lead = b""
             if fh.seek(0, os.SEEK_END):  # after a line that was cut short, start a fresh one
