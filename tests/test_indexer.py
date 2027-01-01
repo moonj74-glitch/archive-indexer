@@ -99,6 +99,47 @@ def test_second_run_skips_unchanged_and_picks_up_changes(tmp_path):
     assert len(client.calls) == 1
 
 
+def _same_second_edit(path):
+    """Other words, the same length, the same whole second."""
+    was = path.stat().st_mtime_ns
+    path.write_bytes(path.read_bytes().replace(b"logic", b"music"))
+    second = was // 10**9 * 10**9
+    os.utime(path, ns=(was, second + (was - second + 5 * 10**8) % 10**9))
+
+
+def test_a_change_within_the_same_second_is_noticed(tmp_path):
+    """The nine reviews, December 29, 2026: same size, same second, other words, and it counted as unchanged."""
+    root, cfg = setup(tmp_path)
+    assert main(["--config", str(cfg)], client=FakeClient(GOOD)) == 0
+    _same_second_edit(root / "a.txt")
+    client = FakeClient(GOOD)
+    assert main(["--config", str(cfg)], client=client) == 0
+    assert len(client.calls) == 1
+    client = FakeClient(GOOD)
+    assert main(["--config", str(cfg)], client=client) == 0
+    assert client.calls == []
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_a_catalog_from_before_is_checked_once_and_nothing_is_paid_twice(tmp_path, monkeypatch, edited):
+    root, cfg = setup(tmp_path)
+    (root / "copy.txt").write_bytes((root / "c.pdf").read_bytes())
+    assert main(["--config", str(cfg)], client=FakeClient(GOOD)) == 0
+    cat = tmp_path / "out" / "catalog.json"
+    data = json.loads(cat.read_text(encoding="utf-8"))
+    for f in data["files"]:
+        del f["modified_ns"]
+    cat.write_text(json.dumps(data), encoding="utf-8")
+    if edited:  # a change the old program had already missed
+        _same_second_edit(root / "a.txt")
+    client = FakeClient(GOOD)
+    assert main(["--config", str(cfg)], client=client) == 0
+    assert len(client.calls) == edited
+    assert all(f["modified_ns"] for f in read_catalog(tmp_path)["files"])
+    monkeypatch.setattr("archive_indexer.indexer.sha256_file", lambda p: pytest.fail("read again"))
+    assert main(["--config", str(cfg)], client=FakeClient(GOOD)) == 0
+
+
 def test_touched_but_same_content_is_not_resent(tmp_path):
     root, cfg = setup(tmp_path)
     main(["--config", str(cfg)], client=FakeClient(GOOD))
@@ -271,7 +312,7 @@ def test_usage_json_machine_readable(tmp_path, capsys):
     review = tmp_path / "out"
     log = review / "_state" / "usage.jsonl"
     log.parent.mkdir(parents=True, exist_ok=True)
-    log.write_text(json.dumps({"time": "2026-12-16T10:00:00", "program": "archive-indexer", "cost_usd": 0.25, "input_tokens": 8, "output_tokens": 4}) + "\n", encoding="utf-8")
+    log.write_text(json.dumps({"time": time.strftime("%Y-%m-01T10:00:00"), "program": "archive-indexer", "cost_usd": 0.25, "input_tokens": 8, "output_tokens": 4}) + "\n", encoding="utf-8")
     assert cli_main(["--config", str(cfg), "--usage", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["calls"] == 1 and payload["total_usd"] == 0.25

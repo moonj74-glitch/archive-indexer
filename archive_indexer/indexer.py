@@ -388,6 +388,16 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             log.warning("skipped this time, could not be opened: %s (%s)", fp, e)
             counts["failed"] += 1
             continue
+        finest = st.st_mtime_ns  # "modified" is in whole seconds, and a file can change twice in one
+        if old and old.get("sha256") and "modified_ns" not in old and (old.get("size_bytes"), old.get("modified")) == (st.st_size, modified):
+            # Written down before this was kept: read the file once to be sure. Nothing is sent for that.
+            try:
+                old["modified_ns"] = finest if sha256_file(fp) == old["sha256"] else None
+            except OSError as e:
+                log.warning("skipped this time, could not be read: %s (%s)", fp, e)
+                counts["failed"] += 1
+                continue
+        same_file = bool(old) and (old.get("size_bytes"), old.get("modified_ns")) == (st.st_size, finest)
         # A copy of content that was declined or failed, whose original is gone from disk, takes the
         # original's place: it carries the same status and the tries already paid for, so --retry-failed
         # can send it and an unasked run does not pay again. A second copy points to the first.
@@ -395,7 +405,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             gone = old.get("duplicate_of") or ""
             target = entries.get(gone, {})
             if (gone not in on_disk and target.get("status") == "indexed" and target.get("sha256") == old.get("sha256")
-                    and (old.get("size_bytes"), old.get("modified")) == (st.st_size, modified)):  # an edited copy is no heir
+                    and same_file):  # an edited copy is no heir
                 heir = digest_index.get(old["sha256"])
                 if heir in on_disk:
                     old["duplicate_of"] = heir
@@ -405,7 +415,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                     digest_index[old["sha256"]] = key
             if (gone not in on_disk and target.get("status") in ("declined", "error")
                     and target.get("sha256") == old.get("sha256")
-                    and (old.get("size_bytes"), old.get("modified")) == (st.st_size, modified)):
+                    and same_file):
                 heir = tried_index.get(old.get("sha256"))
                 if heir and heir != key:
                     old["duplicate_of"] = heir
@@ -420,7 +430,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         # A copy is only described through its original. If that has changed since, the copy needs its own.
         copied = entries.get((old or {}).get("duplicate_of") or "", {})
         orphan = bool(old) and old.get("status") == "duplicate" and copied.get("sha256") != old.get("sha256")
-        if old and not orphan and old.get("size_bytes") == st.st_size and old.get("modified") == modified:
+        if same_file and not orphan:
             # API errors (network, overload) are retried on later runs, up to
             # MAX_ATTEMPTS. Declined files wait for --retry-failed.
             auto_retry = old.get("status") == "error" and old.get("attempts", 1) < MAX_ATTEMPTS
@@ -435,7 +445,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             continue
         if old and old.get("sha256") == digest and old.get("status") == "indexed":
             # Same content, only the timestamp moved: keep the old entry.
-            old.update(modified=modified, size_bytes=st.st_size)
+            old.update(modified=modified, modified_ns=finest, size_bytes=st.st_size)
             counts["unchanged"] += 1
             continue
         if old and old.get("sha256") == digest and not retry_failed and (
@@ -444,7 +454,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             # Same content, only the timestamp moved (a sync program or a backup touched it).
             # A declined file, or one already tried MAX_ATTEMPTS times, is not paid for again
             # just because its date changed. --retry-failed or a real edit sends it again.
-            old.update(modified=modified, size_bytes=st.st_size)
+            old.update(modified=modified, modified_ns=finest, size_bytes=st.st_size)
             counts["unchanged"] += 1
             continue
         kept = _kept_answer(s, key, digest)
@@ -455,7 +465,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                 continue
             base = {"path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
                     "filename": fp.name, "ext": fp.suffix.lower(), "size_bytes": st.st_size,
-                    "modified": modified, "sha256": digest}
+                    "modified": modified, "modified_ns": finest, "sha256": digest}
             entries[key] = _entry_from_answer(base, kept.get("earlier") or {}, kept, book_codes)
             if entries[key]["status"] == "indexed":
                 digest_index[digest] = key
@@ -474,14 +484,14 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             entries[key] = _in_place_of(entries[dup], {
                 "path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
                 "filename": fp.name, "ext": fp.suffix.lower(), "size_bytes": st.st_size,
-                "modified": modified, "sha256": digest})
+                "modified": modified, "modified_ns": finest, "sha256": digest})
             digest_index[digest] = key
             counts["unchanged"] += 1
             continue
         if dup and dup != key and entries.get(dup, {}).get("sha256") == digest:
             entries[key] = {"path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
                             "filename": fp.name, "ext": fp.suffix.lower(), "size_bytes": st.st_size,
-                            "modified": modified, "sha256": digest,
+                            "modified": modified, "modified_ns": finest, "sha256": digest,
                             "status": "duplicate", "duplicate_of": dup,
                             "note": "identical content already cataloged"}
             counts["duplicates"] += 1
@@ -490,7 +500,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         if tried and tried != key and entries.get(tried, {}).get("sha256") == digest:
             entries[key] = {"path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
                             "filename": fp.name, "ext": fp.suffix.lower(), "size_bytes": st.st_size,
-                            "modified": modified, "sha256": digest,
+                            "modified": modified, "modified_ns": finest, "sha256": digest,
                             "status": "duplicate", "duplicate_of": tried,
                             "note": "identical content to a file that could not be described yet; not sent again"}
             counts["duplicates"] += 1
@@ -498,7 +508,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
 
         base = {"path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
                 "filename": fp.name, "ext": fp.suffix.lower(), "size_bytes": st.st_size,
-                "modified": modified, "sha256": digest}
+                "modified": modified, "modified_ns": finest, "sha256": digest}
         earlier = {}
         if old and old.get("summary"):  # until the new version is described, keep what was known about the old one
             earlier = {k: old[k] for k in DESCRIPTION if k in old}
