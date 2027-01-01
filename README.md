@@ -13,7 +13,7 @@ It runs in the background on the Claude API, using your monthly API credits. It 
 ## What it does on each run
 
 1. Looks through every folder in `roots` for `.docx`, `.pdf`, `.txt` and `.md` files.
-2. Skips any file it already cataloged that hasn't changed (same size and date, or same contents).
+2. Skips any file it already cataloged that hasn't changed (same size and date, or same contents). One case is missed: a file replaced by different contents of exactly the same size, with the old date put back on it.
 3. Sends each new or changed file to Claude and saves the catalog after every file, so a stopped run loses nothing and the next run picks up where it left off.
 4. Stops when it reaches your per-run or monthly spending cap.
 
