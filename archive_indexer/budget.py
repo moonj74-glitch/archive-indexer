@@ -132,6 +132,7 @@ class Budget:
                         continue
                     try:
                         row = json.loads(line)
+                        datetime.fromisoformat(row["time"])
                         row["cost_usd"] = float(row["cost_usd"])
                         if not math.isfinite(row["cost_usd"]) or row["cost_usd"] < 0:
                             raise ValueError("cost")
@@ -156,7 +157,10 @@ class Budget:
                 f"per-run cap ${self.per_run_cap_usd:.2f} would be passed "
                 f"(spent ${self.run_spent:.2f} this run, next call up to ${estimate:.2f})"
             )
-        if not self.month_spent() + estimate <= self.monthly_cap_usd:
+        spent = self.month_spent()
+        if self.unreadable:
+            raise CapReached("monthly spend cannot be verified; check damaged rows in usage.jsonl")
+        if not spent + estimate <= self.monthly_cap_usd:
             raise CapReached(
                 f"monthly cap ${self.monthly_cap_usd:.2f} would be passed "
                 f"(spent ${self.month_spent():.2f} this month, next call up to ${estimate:.2f})"

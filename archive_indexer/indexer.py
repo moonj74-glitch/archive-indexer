@@ -203,9 +203,9 @@ def save_catalog(s: Settings, entries: dict[str, dict]) -> None:
     for i, row in enumerate(rows):
         if row.get("status") == "duplicate":
             target = entries.get(row["duplicate_of"], {})
-            if target.get("sha256") != row.get("sha256") or (
+            if row.get("description_is_for_earlier_version") or target.get("sha256") != row.get("sha256") or (
                     target.get("status") == "indexed" and target.get("description_is_for_earlier_version")):
-                rows[i] = {**row, "status": "error", "note": "original changed; recheck this copy"}
+                rows[i] = {**row, "status": "error", "note": "file or original changed; recheck this copy"}
                 del rows[i]["duplicate_of"]
     s.output.mkdir(parents=True, exist_ok=True)
     atomic_write_json(s.output / "catalog.json", {
@@ -378,23 +378,37 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
     entries = load_catalog(cat_path)
     unread: list[Path] = []
     files = find_files(s, unread)
-    # File saved answers at their own paths first, before considering copies.
-    recovering = {json.loads(p.read_text(encoding="utf-8"))["path"]
-                  for p in (s.state / "answers").glob("*.json")}
-    if recovering:
-        files.sort(key=lambda pair: str(pair[1]) not in recovering)
+    # Prefer the original owner of each saved answer.
+    recovering = set()
+    for p in (s.state / "answers").glob("*.json"):
+        try:
+            recovering.add(json.loads(p.read_text(encoding="utf-8"))["path"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            # Keep the file. A matching digest still stops in _kept_answer before any call.
+            log.warning("could not read saved answer %s: %s", p, exc)
     counts = {"seen": len(files), "indexed": 0, "unchanged": 0, "skipped": 0,
               "failed": 0, "duplicates": 0, "would_index": 0, "estimated_usd": 0.0, "spent_usd": 0.0,
               "stopped_by_cap": "", "recovered": 0}
     # Content-hash index of already-cataloged files: identical bytes under a new name
     # are marked duplicate instead of re-sent to the API.
     on_disk = {str(fp) for _, fp in files}
-    # A cap or interruption can stop the loop before it reaches a changed
-    # paper. Flag the old description before the first checkpoint, not after.
-    for _, fp in files:
-        entry = entries.get(str(fp))
-        if entry and entry.get("status") == "indexed":
-            _flag_change(fp, entry)
+    def flag_changes():
+        for _, fp in files:
+            entry = entries.get(str(fp))
+            if entry and entry.get("status") in ("indexed", "duplicate"):
+                _flag_change(fp, entry)
+
+    flag_changes()  # a cap may stop the loop before it reaches a changed paper
+    # Give copies a chance to inherit the paid description before replacing it.
+    def priority(pair):
+        key = str(pair[1])
+        row = entries.get(key, {})
+        original = entries.get(row.get("duplicate_of"), {})
+        if original.get("description_is_for_earlier_version") and not row.get("description_is_for_earlier_version"):
+            return 0  # inherit before filing even a recovered replacement
+        return 1 if key in recovering else 2
+
+    files.sort(key=priority)
     digest_index = {e.get("sha256"): p for p, e in sorted(entries.items(), key=lambda pe: pe[0] in on_disk)
                     if e.get("status") == "indexed" and e.get("sha256")}  # files still on disk last, so they win
     # Content that was already sent and could not be described (declined, or an answer that
@@ -404,8 +418,8 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
     tried_index = {e["sha256"]: p for p, e in entries.items()
                    if (e.get("status") == "declined" or (e.get("status") == "error" and "attempts" in e))
                    and e.get("sha256") and p in on_disk}
-    gone_declines = {e["sha256"]: e for p, e in entries.items()
-                     if e.get("status") == "declined" and e.get("sha256") and p not in on_disk}
+    gone_attempts = {e["sha256"]: e for p, e in entries.items() if p not in on_disk and e.get("sha256")
+                     and (e.get("status") == "declined" or (e.get("status") == "error" and "attempts" in e))}
     budget = Budget(s.state / "usage.jsonl", s.monthly_cap, s.run_cap)
     try:
         for m in attempts(s.model, s.use_fallbacks):
@@ -484,9 +498,9 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         orphan = bool(old) and old.get("status") == "duplicate" and (
             copied.get("sha256") != old.get("sha256") or
             (copied.get("status") == "indexed" and copied.get("description_is_for_earlier_version")))
-        if same_file and old.get("status") == "indexed":
+        if same_file and old.get("status") in ("indexed", "duplicate"):
             old.pop("description_is_for_earlier_version", None)
-        if same_file and not orphan:
+        if same_file and not orphan and key not in recovering:
             # API errors (network, overload) are retried on later runs, up to
             # MAX_ATTEMPTS. Declined files wait for --retry-failed.
             auto_retry = old.get("status") == "error" and old.get("attempts", 1) < MAX_ATTEMPTS
@@ -505,7 +519,8 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             old.update(modified=modified, modified_ns=finest, size_bytes=st.st_size)
             counts["unchanged"] += 1
             continue
-        if old and old.get("sha256") == digest and not retry_failed and (
+        kept = _kept_answer(s, key, digest)
+        if kept is None and old and old.get("sha256") == digest and not retry_failed and (
                 old.get("status") == "declined"
                 or (old.get("status") == "error" and old.get("attempts", 1) >= MAX_ATTEMPTS)):
             # Same content, only the timestamp moved (a sync program or a backup touched it).
@@ -514,7 +529,6 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             old.update(modified=modified, modified_ns=finest, size_bytes=st.st_size)
             counts["unchanged"] += 1
             continue
-        kept = _kept_answer(s, key, digest)
         if kept is not None:
             # Paid for by an earlier run that could not finish filing it: file it now, no new call.
             if dry_run:
@@ -525,6 +539,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                     "modified": modified, "modified_ns": finest, "sha256": digest}
             entries[key] = _entry_from_answer(base, kept.get("earlier") or {}, kept, book_codes)
             if entries[key]["status"] == "indexed":
+                _flag_change(fp, entries[key])
                 digest_index[digest] = key
                 counts["indexed"] += 1
             else:
@@ -567,16 +582,21 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         base = {"path": key, "root": str(root), "relative_path": str(fp.relative_to(root)),
                 "filename": fp.name, "ext": fp.suffix.lower(), "size_bytes": st.st_size,
                 "modified": modified, "modified_ns": finest, "sha256": digest}
-        if digest in gone_declines and not retry_failed:
-            entries[key] = {**base, "status": "declined", "note": gone_declines[digest].get("note", "")}
-            tried_index[digest] = key
-            counts["unchanged"] += 1
-            continue
         earlier = {}
         if old and old.get("summary"):  # until the new version is described, keep what was known about the old one
             earlier = {k: old[k] for k in DESCRIPTION if k in old}
             earlier["description_is_for_earlier_version"] = True
         tries = old.get("attempts", 1) if old and old.get("status") == "error" and old.get("sha256") == digest else 0
+        prior = gone_attempts.get(digest)
+        if prior and not retry_failed:
+            tries = max(tries, prior.get("attempts", 0))
+            if prior["status"] == "declined" or tries >= MAX_ATTEMPTS:
+                entries[key] = {**base, **earlier, "status": prior["status"], "note": prior.get("note", "")}
+                if tries:
+                    entries[key]["attempts"] = tries
+                tried_index[digest] = key
+                counts["unchanged"] += 1
+                continue
         try:
             text = extract_text(fp)
             # A sync client may replace the paper between hashing and extraction.
@@ -630,6 +650,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                 budget.cancel()
             else:
                 counts["spent_usd"] += budget.assume_spent(type(e).__name__)
+                done_this_run += 1
             if is_fatal(e):
                 raise
             entries[key] = {**base, **earlier, "status": "error",
@@ -679,13 +700,16 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
     # Files that are gone from disk stay in the catalog but are marked missing.
     if not dry_run:
         def looked_at(p: Path) -> bool:
-            return any(p.is_relative_to(r) for r in s.roots) and not any(p.is_relative_to(u) for u in unread)
+            return (p.suffix.lower() in s.extensions
+                    and any(p.is_relative_to(r) and not _excluded(p.relative_to(r), s.exclude) for r in s.roots)
+                    and not any(p.is_relative_to(u) for u in unread))
 
         for key, e in entries.items():
             if key not in live_paths and looked_at(Path(key)) and counts["stopped_by_cap"] == "":
                 e["missing_since"] = e.get("missing_since") or datetime.now().date().isoformat()
             elif key in live_paths:
                 e.pop("missing_since", None)
+        flag_changes()  # an earlier paper may have changed during a later call
         save_catalog(s, entries)
     counts["estimated_usd"] = round(counts["estimated_usd"], 2)
     counts["spent_usd"] = round(counts["spent_usd"], 4)
