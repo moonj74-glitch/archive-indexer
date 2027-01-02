@@ -500,5 +500,6 @@ def test_an_odd_answer_does_not_stop_the_run(box, odd):
     (box.docs / "a.txt").write_text(WORDS)
     (box.docs / "b.txt").write_text(WORDS + "Another file. ")
     assert box.run(FakeClient({**GOOD, **odd})) == 0
-    assert box.entry("a.txt")["status"] == "indexed" and box.entry("b.txt")["status"] == "indexed"
+    want = "error" if "summary" in odd else "indexed"  # without a summary there is no description (GPT, 2027-01-01)
+    assert box.entry("a.txt")["status"] == want and box.entry("b.txt")["status"] == want
     assert len(box.spent()) == 2

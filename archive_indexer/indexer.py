@@ -293,9 +293,8 @@ def _entry_from_answer(base: dict, earlier: dict, a: dict, book_codes: list[str]
     d = a.get("data")
     if d is not None and not _text(d.get("summary")):
         log.warning("empty summary for %s; keeping any earlier description", base["path"])
-        if earlier:
-            return {**base, **earlier, **stamp, "status": "error", "attempts": a.get("attempts", 1),
-                    "note": "empty summary; kept the earlier description"}
+        return {**base, **earlier, **stamp, "status": "error", "attempts": a.get("attempts", 1),
+                "note": "empty summary; kept the earlier description" if earlier else "empty summary"}
     if d is None:
         status = "declined" if a.get("stop_reason") == "refusal" else "error"
         entry = {**base, **earlier, **stamp, "status": status, "note": a.get("note", "")}
